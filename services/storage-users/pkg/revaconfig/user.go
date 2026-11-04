@@ -24,7 +24,7 @@ func StorageProviderDrivers(cfg *config.Config) map[string]any {
 	}
 }
 
-// DataProviderDrivers are the drivers for the storage provider
+// DataProviderDrivers are the drivers for the data provider
 func DataProviderDrivers(cfg *config.Config) map[string]any {
 	return map[string]any{
 		"eos":          EOS(cfg),
@@ -36,9 +36,18 @@ func DataProviderDrivers(cfg *config.Config) map[string]any {
 		"decomposed":   Decomposed(cfg),
 		"decomposeds3": DecomposedS3(cfg),
 		"posix":        Posix(cfg, false, false),
-		"kvfs":         KVFS(cfg),
+		"kvfs":         WithoutGC(KVFS(cfg)),
 
 		"ocis": Decomposed(cfg),           // deprecated: use decomposed
 		"s3ng": DecomposedS3NoEvents(cfg), // deprecated: use decomposeds3
 	}
+}
+
+// WithoutGC returns the kvfs driver config with its GC loop disabled. The
+// process builds the driver twice (storage provider and data provider); only
+// the storage provider's instance sweeps, and a one-shot CLI never does.
+func WithoutGC(kvfs map[string]any) map[string]any {
+	kvfs["gc_enabled"] = false
+	kvfs["gc_run_on_start"] = false
+	return kvfs
 }

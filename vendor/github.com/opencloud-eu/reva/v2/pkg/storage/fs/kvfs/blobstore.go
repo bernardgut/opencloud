@@ -62,7 +62,7 @@ type BlobStore interface {
 // storage-system both point at bucket "opencloud"), every physical object key is
 // namespaced under this instance's blob prefix ("<prefix>/<spaceID>/..."). This
 // keeps each instance's objects in a disjoint keyspace so that one instance's GC
-// can never enumerate — and therefore never reap — another instance's blobs. The
+// can never enumerate - and therefore never reap - another instance's blobs. The
 // prefix is an internal physical-layout detail: callers always work with logical
 // keys ("<spaceID>/...") produced by BlobKey, and the blobstore adds/strips the
 // prefix at its boundary.
@@ -140,7 +140,7 @@ func parseSpacePrefix(commonPrefix, blobPrefix string) (string, bool) {
 	if blobPrefix != "" {
 		want := blobPrefix + "/"
 		if !strings.HasPrefix(commonPrefix, want) {
-			return "", false // belongs to another instance — never reap
+			return "", false // belongs to another instance - never reap
 		}
 		commonPrefix = strings.TrimPrefix(commonPrefix, want)
 	}
@@ -321,6 +321,11 @@ func (bs *S3Blobstore) AbortMultipartUpload(ctx context.Context, key, uploadID s
 	err := bs.core.AbortMultipartUpload(ctx, bs.bucket, bs.physicalKey(key), uploadID)
 	BlobOperationDuration.WithLabelValues("multipart_abort").Observe(time.Since(start).Seconds())
 	if err != nil {
+		// An upload already gone is the aborted state: callers retry aborts
+		// across GC sweeps and must converge.
+		if minio.ToErrorResponse(err).Code == "NoSuchUpload" {
+			return nil
+		}
 		return errors.Wrapf(err, "kvfs: failed to abort multipart upload for %s", key)
 	}
 	return nil
@@ -354,7 +359,7 @@ func (bs *S3Blobstore) ListBlobs(ctx context.Context, prefix string) ([]BlobInfo
 // ListSpacePrefixes returns the top-level "<spaceID>" prefixes present for THIS
 // instance only. The listing is scoped to this instance's blob namespace
 // ("<prefix>/") and common prefixes outside it are skipped, so a residue sweep
-// can never enumerate — and therefore never reap — another instance's spaces
+// can never enumerate - and therefore never reap - another instance's spaces
 // that happen to share the bucket. Uses a delimiter list (Recursive: false) so
 // the cost is one listing of the common prefixes, not a full object enumeration.
 func (bs *S3Blobstore) ListSpacePrefixes(ctx context.Context) ([]string, error) {

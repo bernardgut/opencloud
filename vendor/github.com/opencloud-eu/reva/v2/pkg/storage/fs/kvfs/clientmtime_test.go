@@ -31,7 +31,7 @@ import (
 	"github.com/opencloud-eu/reva/v2/pkg/storage"
 )
 
-const y2001 = int64(1000000000) * int64(time.Second) // 2001-09-09T01:46:40Z
+const y2001 = int64(1000000000) * int64(time.Second) // one billion seconds after the epoch
 
 func rootChildRef(name string) *provider.Reference {
 	return &provider.Reference{ResourceId: &provider.ResourceId{StorageId: "st", SpaceId: "s1", OpaqueId: "root"}, Path: "./" + name}

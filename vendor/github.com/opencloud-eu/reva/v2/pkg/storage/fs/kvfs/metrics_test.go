@@ -81,7 +81,20 @@ func TestMetricsRegistration(t *testing.T) {
 		"kvfs_gc_trash_reconciled_total",
 		"kvfs_kv_authoritative_reads_total",
 		"kvfs_kv_authoritative_read_duration_seconds",
+		"kvfs_kv_authoritative_read_bytes_total",
 		"kvfs_authoritative_read_timeout_seconds",
+		"kvfs_kv_listing_entries_after_marker_total",
+		"kvfs_kv_listing_follower_behind_total",
+		"kvfs_listing_timeout_seconds",
+		"kvfs_gc_delete_candidates_kept_total",
+		"kvfs_kv_uploads_undecodable_skipped_total",
+		"kvfs_multipart_abort_failures_total",
+		"kvfs_gc_rootless_spaces_total",
+		"kvfs_gc_rootless_spaces_repaired_total",
+		"kvfs_gc_upload_sessions_abandoned_total",
+		"kvfs_gc_upload_reap_runs_total",
+		"kvfs_kv_ensure_replicas_failures_total",
+		"kvfs_gc_run_blobs_scanned_total",
 	}
 
 	// promauto registers metrics at init time, but counter/gauge/histogram vecs
@@ -100,7 +113,19 @@ func TestMetricsRegistration(t *testing.T) {
 	GCTrashReconciled.Inc()
 	KVAuthoritativeReads.WithLabelValues("t-children", "confirmed_absent")
 	KVAuthoritativeReadDuration.WithLabelValues("t-children")
+	KVAuthoritativeReadBytes.WithLabelValues("t-children")
 	AuthoritativeReadTimeoutGauge.WithLabelValues("oc")
+	ListingEntriesAfterMarker.WithLabelValues("t-nodes")
+	ListingFollowerBehind.WithLabelValues("t-nodes")
+	ListingTimeoutGauge.WithLabelValues("oc")
+	UploadsUndecodableSkipped.WithLabelValues("t-uploads")
+	MultipartAbortFailures.WithLabelValues("space-teardown")
+	GCRootlessSpaces.Add(0)
+	GCRootlessSpacesRepaired.Add(0)
+	GCUploadSessionsAbandoned.Add(0)
+	GCCandidatesKept.WithLabelValues("oc", "rebuild-caught")
+	EnsureReplicasFailures.WithLabelValues("t-nodes")
+	GCRunBlobsScanned.Add(0)
 
 	metrics = gatherKVFSMetrics(t)
 
@@ -315,7 +340,7 @@ func TestMetricDescriptions(t *testing.T) {
 		{"kvfs_cas_conflicts_total", "Total number of CAS conflict errors detected"},
 		{"kvfs_kv_operation_duration_seconds", "Duration of NATS KV operations in seconds"},
 		{"kvfs_blob_operation_duration_seconds", "Duration of S3 blob operations in seconds"},
-		{"kvfs_upload_in_flight", "Number of uploads currently in progress (per-pod lifetime counter; may drift — see kvfs_oldest_upload_age_seconds)"},
+		{"kvfs_upload_in_flight", "Number of uploads currently in progress (per-pod lifetime counter; may drift - see kvfs_oldest_upload_age_seconds)"},
 		{"kvfs_max_cas_retries", "Effective MaxCASRetries bound per kvfs instance (labeled by bucket prefix)"},
 		{"kvfs_max_delete_depth", "Effective MaxDeleteDepth bound per kvfs instance (labeled by bucket prefix)"},
 		{"kvfs_tree_size_drift_total", "Total number of ancestor CAS failures during tree-size propagation"},
@@ -323,7 +348,19 @@ func TestMetricDescriptions(t *testing.T) {
 		{"kvfs_gc_trash_reconciled_total", "Total number of stale oc-trash entries removed by the GC consistency sweep"},
 		{"kvfs_kv_authoritative_reads_total", "Authoritative leader reads confirming a direct-read miss, by bucket and outcome (lag_caught, confirmed_absent, error)."},
 		{"kvfs_kv_authoritative_read_duration_seconds", "Duration of authoritative leader reads in seconds, by bucket."},
+		{"kvfs_kv_authoritative_read_bytes_total", "Value bytes fetched by authoritative leader reads, by bucket."},
 		{"kvfs_authoritative_read_timeout_seconds", "Effective authoritative leader-read timeout per kvfs instance (labeled by bucket prefix)"},
+		{"kvfs_kv_listing_entries_after_marker_total", "Entries consumed after the count-based end marker, by bucket."},
+		{"kvfs_listing_timeout_seconds", "Effective KV listing drain timeout per kvfs instance (labeled by bucket prefix)"},
+		{"kvfs_gc_delete_candidates_kept_total", "GC delete candidates kept by the write-stability gate, by bucket prefix and reason (rebuild-caught, write-conflict-deferred)."},
+		{"kvfs_kv_uploads_undecodable_skipped_total", "Undecodable upload entries skipped by per-space upload listings, by bucket"},
+		{"kvfs_multipart_abort_failures_total", "S3 multipart abort failures at sites that continue without the abort, by site"},
+		{"kvfs_gc_rootless_spaces_total", "Space entries found without a root node by the GC sweep"},
+		{"kvfs_gc_rootless_spaces_repaired_total", "Root-less space entries whose teardown the GC sweep completed"},
+		{"kvfs_gc_upload_sessions_abandoned_total", "Expired upload sessions dropped after their multipart abort kept failing past the give-up bound; their S3 parts remain for manual cleanup."},
+		{"kvfs_gc_upload_reap_runs_total", "Upload reap ticks per kvfs instance, by bucket prefix and outcome (ok, lock_held, error)."},
+		{"kvfs_kv_ensure_replicas_failures_total", "KV bucket replica upgrades that failed at driver start, by bucket."},
+		{"kvfs_gc_run_blobs_scanned_total", "S3 blobs scanned by garbage collection, added per completed run."},
 	}
 
 	metrics := gatherKVFSMetrics(t)
@@ -349,6 +386,17 @@ func TestMetricTypes(t *testing.T) {
 		"kvfs_tree_size_drift_total",
 		"kvfs_gc_children_reconciled_total",
 		"kvfs_gc_trash_reconciled_total",
+		"kvfs_kv_authoritative_read_bytes_total",
+		"kvfs_kv_listing_entries_after_marker_total",
+		"kvfs_gc_delete_candidates_kept_total",
+		"kvfs_kv_uploads_undecodable_skipped_total",
+		"kvfs_multipart_abort_failures_total",
+		"kvfs_gc_rootless_spaces_total",
+		"kvfs_gc_rootless_spaces_repaired_total",
+		"kvfs_gc_upload_sessions_abandoned_total",
+		"kvfs_gc_upload_reap_runs_total",
+		"kvfs_kv_ensure_replicas_failures_total",
+		"kvfs_gc_run_blobs_scanned_total",
 	}
 	for _, name := range counterMetrics {
 		mf, ok := metrics[name]
@@ -380,6 +428,7 @@ func TestMetricTypes(t *testing.T) {
 		"kvfs_upload_in_flight",
 		"kvfs_max_cas_retries",
 		"kvfs_max_delete_depth",
+		"kvfs_listing_timeout_seconds",
 	}
 	for _, name := range gaugeMetrics {
 		mf, ok := metrics[name]
@@ -394,7 +443,7 @@ func TestMetricTypes(t *testing.T) {
 }
 
 // TestMaxCASRetriesGauge asserts the effective-bound gauge keeps a distinct
-// value per bucket prefix — two instances must not clobber each other.
+// value per bucket prefix - two instances must not clobber each other.
 func TestMaxCASRetriesGauge(t *testing.T) {
 	MaxCASRetriesGauge.WithLabelValues("oc").Set(50)
 	MaxCASRetriesGauge.WithLabelValues("sys").Set(20)
@@ -513,7 +562,7 @@ func TestUpdateUploadAgeMetrics(t *testing.T) {
 	}
 
 	// Per-prefix isolation: another instance's sampler must not clobber
-	// this one — that exact overwrite hid a second instance's backlog
+	// this one - that exact overwrite hid a second instance's backlog
 	// when the gauges were unlabeled.
 	updateUploadAgeMetrics("sys-", nil)
 	if v := getGaugeValue(t, "kvfs_upload_sessions_total", oc); v != 3 {
@@ -549,7 +598,7 @@ func getHistogramCount(t *testing.T, name string, labels map[string]string) uint
 	}
 	m := findMetric(mf, labels)
 	if m == nil {
-		// Not yet observed — count is 0
+		// Not yet observed - count is 0
 		return 0
 	}
 	return m.GetHistogram().GetSampleCount()

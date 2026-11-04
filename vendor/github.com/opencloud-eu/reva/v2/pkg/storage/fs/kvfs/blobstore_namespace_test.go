@@ -46,7 +46,7 @@ func TestBlobNamespace_PhysicalLogicalRoundTrip(t *testing.T) {
 }
 
 // Two instances sharing a bucket must map the SAME logical key to DISJOINT
-// physical keys — otherwise one instance's blobs can collide with or be
+// physical keys - otherwise one instance's blobs can collide with or be
 // enumerated by the other.
 func TestBlobNamespace_InstancesAreDisjoint(t *testing.T) {
 	oc := &S3Blobstore{prefix: "oc"}

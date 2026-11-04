@@ -60,7 +60,7 @@ func (d *kvfsDriver) casRetryLoop(op string, fn func() error) error {
 // desynchronise, and the ceiling rises with contention so heavily
 // contended writers wait proportionally longer.
 //
-// Backwards-compatible signature — every existing call site continues to
+// Backwards-compatible signature - every existing call site continues to
 // pass the attempt index unchanged.
 func casBackoff(attempt int) {
 	const cap = time.Second
@@ -71,14 +71,30 @@ func casBackoff(attempt int) {
 	time.Sleep(time.Duration(rand.Int63n(int64(base) + 1)))
 }
 
+// errChildExists aborts an add intent whose name is already mapped to a
+// different node: applying it would drop the incumbent from the listing with
+// no version snapshot. Carries the incumbent id so the caller can reroute to
+// an overwrite of that node.
+type errChildExists struct {
+	Name       string
+	ExistingID string
+}
+
+func (e errChildExists) Error() string {
+	return "kvfs: child " + e.Name + " already exists under node " + e.ExistingID
+}
+
 // applyChildIntent atomically applies an add and/or remove against the
 // children map for (spaceID, parentID). Retries on CAS conflict up to
-// d.maxCASRetries() — on each retry we re-fetch the current map and
+// d.maxCASRetries() - on each retry we re-fetch the current map and
 // re-apply the intent, so concurrent writers (even from other pods) no
-// longer need their own outer retry loop. Replaces the read-modify-CAS
-// pattern that previously lived in commitFileNode / Delete / Move and
-// re-read the entire (potentially MB-sized) children value on every
-// retry without merging.
+// longer need their own outer retry loop.
+//
+// Adds are create-safe: a name already mapped to a different id aborts the
+// whole intent with errChildExists before any write (re-adding the same id is
+// an idempotent success); removes stay unconditional. A stale read that
+// misses the incumbent carries a stale revision, so its write CAS-conflicts
+// and the retry's re-read surfaces the collision - no leader read needed.
 //
 // Returns the post-update map (after CAS commit) for callers that need it.
 func (d *kvfsDriver) applyChildIntent(spaceID, parentID string, add map[string]string, remove []string) (ChildMap, error) {
@@ -92,6 +108,9 @@ func (d *kvfsDriver) applyChildIntent(spaceID, parentID string, add map[string]s
 			return err
 		}
 		for name, id := range add {
+			if existing, ok := current[name]; ok && existing != id {
+				return errChildExists{Name: name, ExistingID: existing}
+			}
 			current[name] = id
 		}
 		for _, name := range remove {
@@ -147,7 +166,7 @@ func (d *kvfsDriver) updateChildrenWithCASCheck(spaceID, parentID string, modify
 // putNodeWithCAS retries get-modify-put on a node entry. Serialised by the
 // per-node mutex (lockParent keyed by nodeID) so concurrent updates to the
 // same node from one pod go through a queue. The mutex shares its keyspace
-// with applyChildIntent / updateChildrenWithCAS — operations targeting the
+// with applyChildIntent / updateChildrenWithCAS - operations targeting the
 // same node ID (e.g. updating a directory's mtime AND adding to its
 // children) are naturally serialised.
 func (d *kvfsDriver) putNodeWithCAS(spaceID, nodeID string, modify func(node *NodeEntry)) error {

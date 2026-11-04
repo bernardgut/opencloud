@@ -51,6 +51,11 @@ const defaultMaxCASRetries = 100
 // deployments size authoritative_read_timeout past their election window.
 const defaultAuthoritativeReadTimeout = 5 * time.Second
 
+// defaultListingTimeout bounds a whole listing drain. Generous against big
+// spaces and brief churn; small against a pinned caller - GC and user paths
+// both prefer a loud failure over an unprovable listing.
+const defaultListingTimeout = 60 * time.Second
+
 // defaultMaxDeleteDepth bounds recursive delete traversal (trash purge,
 // space delete) when max_delete_depth is unset. Deep enough for any sane
 // tree; shallow enough that the recursion can never threaten the stack.
@@ -110,7 +115,7 @@ type kvfsDriver struct {
 
 	// eventQueue + eventStop drive the async event-publish worker. See
 	// publishEvent / eventPublisher. Bounded buffer (eventQueueSize); on
-	// overflow we drop and increment EventQueueDropped — events are
+	// overflow we drop and increment EventQueueDropped - events are
 	// best-effort downstream.
 	eventQueue chan eventJob
 	eventStop  chan struct{}
@@ -165,13 +170,14 @@ func New(m map[string]interface{}, stream events.Stream, log *zerolog.Logger) (s
 	// (value diverging from the deployment setting) is observable.
 	MaxCASRetriesGauge.WithLabelValues(opts.BucketPrefix).Set(float64(opts.MaxCASRetries))
 	AuthoritativeReadTimeoutGauge.WithLabelValues(opts.BucketPrefix).Set(resolveAuthoritativeReadTimeout(opts).Seconds())
+	ListingTimeoutGauge.WithLabelValues(opts.BucketPrefix).Set(resolveListingTimeout(opts).Seconds())
 	// Same dead-config seam for the recursive-delete depth bound.
 	MaxDeleteDepthGauge.WithLabelValues(opts.BucketPrefix).Set(float64(resolveMaxDeleteDepth(opts)))
 
 	// Initialise the upload-staging cache. Disk-backed (default) requires
 	// the temp directory to exist; create it eagerly so the first
 	// WriteChunk doesn't hit ENOENT under load. A NATS-backed alternative
-	// is available as an opt-in for cross-pod resilience — see upload_cache.go.
+	// is available as an opt-in for cross-pod resilience - see upload_cache.go.
 	var uploadCache UploadCache
 	switch opts.UploadBackend {
 	case "", "disk":
@@ -226,12 +232,12 @@ func New(m map[string]interface{}, stream events.Stream, log *zerolog.Logger) (s
 		commitFailHook: defaultCommitFailHook,
 	}
 	if d.commitFailHook != nil {
-		log.Warn().Msg("kvfs: commit-fail test seam is active — FinishUpload will synthesise commit failures (testing only)")
+		log.Warn().Msg("kvfs: commit-fail test seam is active - FinishUpload will synthesise commit failures (testing only)")
 	}
 	go d.eventPublisher()
 
 	// Background updater for the kvfs_temp_file_bytes_in_flight gauge.
-	// Polls the disk cache's atomic counter every 10 s — cheap.
+	// Polls the disk cache's atomic counter every 10 s - cheap.
 	if dc, ok := uploadCache.(*diskUploadCache); ok {
 		go func() {
 			t := time.NewTicker(10 * time.Second)
@@ -268,18 +274,10 @@ func New(m map[string]interface{}, stream events.Stream, log *zerolog.Logger) (s
 
 	// Upload-staleness sampler: refresh the oc-uploads gauges on every pod.
 	// Kept separate from the GC sweep, which is lock-gated and runs once a
-	// day — this read-only walk must run often and on every pod. Samples
+	// day - this read-only walk must run often and on every pod. Samples
 	// once immediately so the gauges are populated at startup.
 	go func() {
-		sampleUploadAge := func() {
-			uploads, err := d.store.ListAllUploads()
-			if err != nil {
-				d.log.Warn().Err(err).Msg("kvfs: upload-age sampler failed to list uploads")
-				return
-			}
-			updateUploadAgeMetrics(opts.BucketPrefix, uploads)
-		}
-		sampleUploadAge()
+		d.sampleUploadAge()
 		t := time.NewTicker(uploadAgeSampleInterval)
 		defer t.Stop()
 		for {
@@ -287,59 +285,21 @@ func New(m map[string]interface{}, stream events.Stream, log *zerolog.Logger) (s
 			case <-d.eventStop:
 				return
 			case <-t.C:
-				sampleUploadAge()
+				d.sampleUploadAge()
 			}
 		}
 	}()
 
 	if opts.GCEnabled {
-		d.gc = newBlobGC(store, blob, opts, log)
-		d.gc.uploadCache = d.uploadCache
-
-		// Root the sweep context on a driver-owned cancellable context so a
-		// graceful Shutdown/SIGTERM aborts an in-flight sweep and releases the
-		// gc-sweep lock immediately (the SIGTERM fast-path).
-		gcCtx, gcCancel := context.WithCancel(context.Background())
-		d.gcCancel = gcCancel
-		d.gc.baseCtx = gcCtx
-
-		// Reuse the ONE crash-safe deletion path for GC space reaping:
-		// deleteSpaceContents (detached commit ctx) + DeleteSpace, identical
-		// to DeleteStorageSpace. The GC never re-implements deletion.
-		d.gc.reapSpace = func(ctx context.Context, spaceID, rootID string) error {
-			cctx, cancel := d.commitPhase(ctx)
-			defer cancel()
-			// A depth-bound violation surfaces through the GC's error
-			// accounting and the reap retries next cycle; the bound must
-			// be raised for such a space to ever be reaped.
-			if err := d.deleteSpaceContents(cctx, spaceID, rootID); err != nil {
-				return err
-			}
-			return d.store.DeleteSpace(spaceID)
-		}
-
-		// Identity-orphan reaping needs a live-user signal. Build a resolver
-		// from the service's gateway + service-account config. On any missing
-		// config or construction error, degrade gracefully to a nil resolver:
-		// identity reaping is disabled but the internal residue sweep still
-		// runs. storage-system leaves these unset (no personal spaces).
-		saIDs := collectServiceAccountIDs(opts.ServiceAccountID)
-		if resolver, rerr := newCS3UserResolver(opts.GatewayAddr, opts.ServiceAccountID, opts.ServiceAccountSecret, saIDs, log); rerr != nil {
-			log.Warn().Err(rerr).Msg("kvfs: GC identity reaping disabled (resolver unavailable); residue sweep still active")
-		} else {
-			d.gc.resolver = resolver
-			log.Info().Str("gateway", opts.GatewayAddr).Int("service_accounts", len(saIDs)).Msg("kvfs: GC identity reaping enabled")
-		}
-
+		d.wireGC()
 		d.gc.Start()
 		log.Info().
 			Bool("dry_run", opts.GCDryRun).
 			Str("interval", opts.GCInterval).
 			Str("min_age", opts.GCMinAge).
+			Str("upload_reap_interval", opts.GCUploadReapInterval).
 			Bool("identity_reaping", d.gc.resolver != nil).
 			Msg("blob garbage collection enabled")
-	} else if opts.MaxVersions > 0 {
-		log.Warn().Int("max_versions", opts.MaxVersions).Msg("kvfs: max_versions trims version entries only; enable gc_enabled to reclaim their blobs")
 	}
 
 	return d, nil
@@ -404,7 +364,7 @@ func (d *kvfsDriver) commitPhase(ctx context.Context) (context.Context, context.
 }
 
 // lockParent acquires the per-parent in-process mutex. Returns the unlock
-// function — callers should defer it. Cross-pod writers still race on the
+// function - callers should defer it. Cross-pod writers still race on the
 // NATS CAS rev, but pod-local writers no longer thrash each other.
 func (d *kvfsDriver) lockParent(spaceID, parentID string) func() {
 	key := spaceID + "/" + parentID
@@ -417,7 +377,7 @@ func (d *kvfsDriver) lockParent(spaceID, parentID string) func() {
 // eventJob pairs the lazily-built event with a detached, value-preserving
 // copy of the originating request context. The async worker publishes with
 // that ctx so events.Publish can still derive traceParent + initiatorID
-// (trace correlation + downstream self-notification suppression) — values the
+// (trace correlation + downstream self-notification suppression) - values the
 // old synchronous path carried but a bare context.Background() would drop.
 type eventJob struct {
 	ctx context.Context
@@ -426,7 +386,7 @@ type eventJob struct {
 
 // publishEventAsync enqueues an event for the async publisher worker. If the
 // queue is full (slow downstream consumer) the event is dropped and a
-// counter increments — events are best-effort. The request ctx is detached
+// counter increments - events are best-effort. The request ctx is detached
 // via context.WithoutCancel so its values survive the request's lifetime
 // without keeping it cancelable.
 func (d *kvfsDriver) publishEventAsync(ctx context.Context, evf func() interface{}) {
@@ -443,7 +403,7 @@ func (d *kvfsDriver) publishEventAsync(ctx context.Context, evf func() interface
 }
 
 // eventPublisher drains the event queue in the background. One worker is
-// sufficient — events are small and the stream is fast under normal load.
+// sufficient - events are small and the stream is fast under normal load.
 func (d *kvfsDriver) eventPublisher() {
 	for {
 		select {
@@ -468,41 +428,6 @@ func (d *kvfsDriver) doPublish(ctx context.Context, evf func() interface{}) {
 		d.log.Error().Err(err).Msg("failed to publish event")
 	}
 }
-
-// updateUploadAgeMetrics sets the oldest-age and session-count gauges from a
-// snapshot of the instance's uploads bucket. Driven by the sampler goroutine
-// in New. The prefix label keeps concurrent instances' samplers from
-// overwriting each other on the shared registry.
-func updateUploadAgeMetrics(prefix string, uploads []*UploadSession) {
-	UploadSessionsTotal.WithLabelValues(prefix).Set(float64(len(uploads)))
-	if len(uploads) == 0 {
-		OldestUploadAgeSeconds.WithLabelValues(prefix).Set(0)
-		return
-	}
-	now := time.Now().Unix()
-	var oldest int64
-	for _, u := range uploads {
-		// createdAt is not tracked; approximate as Expires - uploadSessionTTL.
-		var createdAt int64
-		if u.Expires > 0 {
-			createdAt = u.Expires - int64(uploadSessionTTL.Seconds())
-		}
-		if createdAt > 0 {
-			age := now - createdAt
-			if age > oldest {
-				oldest = age
-			}
-		}
-	}
-	if oldest < 0 {
-		oldest = 0
-	}
-	OldestUploadAgeSeconds.WithLabelValues(prefix).Set(float64(oldest))
-}
-
-// --- Space operations ---
-
-// --- Read operations ---
 
 // GetMD returns resource info for the referenced resource.
 func (d *kvfsDriver) GetMD(ctx context.Context, ref *provider.Reference, mdKeys, fieldMask []string) (*provider.ResourceInfo, error) {
@@ -685,7 +610,7 @@ func (d *kvfsDriver) CreateDir(ctx context.Context, ref *provider.Reference) err
 		return err
 	}
 
-	// Detached commit context — three NATS bucket touches (PutNode root,
+	// Detached commit context - three NATS bucket touches (PutNode root,
 	// PutChildren root, PutChildren parent) must run to completion or
 	// leave consistent retryable half-state. See [kvfsDriver.commitPhase].
 	commitCtx, cancel := d.commitPhase(ctx)
@@ -777,7 +702,7 @@ func (d *kvfsDriver) Delete(ctx context.Context, ref *provider.Reference) error 
 
 	// Write the trash entry first (intent record). If we crash after this
 	// but before removing from the parent, the node appears in both the tree
-	// and the trash — harmless and self-correcting on the next delete attempt.
+	// and the trash - harmless and self-correcting on the next delete attempt.
 	trashEntry := &TrashEntry{
 		Key:          uuid.New().String(),
 		NodeID:       nodeID,
@@ -1076,11 +1001,11 @@ func checkLockID(lockID string, node *NodeEntry) error {
 // --- Helper functions ---
 
 // publishEvent enqueues an event for the async publisher worker. The
-// event is constructed lazily via evf — on a no-stream driver or a
+// event is constructed lazily via evf - on a no-stream driver or a
 // dropped overflow, the constructor never runs.
 //
 // Publisher inventory: the driver publishes ONLY what reva's gRPC
-// eventsmiddleware cannot observe — FileUploaded (simple PUT, empty-file
+// eventsmiddleware cannot observe - FileUploaded (simple PUT, empty-file
 // commit, TUS FinishUpload; the middleware has no InitiateFileUpload case and
 // the datatx uff callback path does not apply here) and ItemMoved (no Move
 // case in the middleware; decomposedfs self-publishes it too). Everything the

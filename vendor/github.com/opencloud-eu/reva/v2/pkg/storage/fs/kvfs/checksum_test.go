@@ -176,7 +176,7 @@ func TestFinishUpload_MultipleChunks_Checksum(t *testing.T) {
 
 	// Modern disk-staged path: both chunks land in the upload cache and the
 	// SHA-1 is computed over the reassembled body at FinishUpload. (Multiple
-	// chunks on ONE instance — see TestFinishUpload_MultiRequest_Checksum for
+	// chunks on ONE instance - see TestFinishUpload_MultiRequest_Checksum for
 	// the cross-request lifecycle that reproduces the hasher-reset bug.)
 	session := &UploadSession{
 		ID:       "sess-mc-1",
@@ -224,7 +224,7 @@ func TestFinishUpload_MultipleChunks_Checksum(t *testing.T) {
 // *kvfsUpload per request. A correct stored checksum must reflect the FULL
 // staged body, not just the bytes of the request that happened to run
 // FinishUpload. This is the regression guard for the per-request hasher-reset
-// bug — pre-fix the stored SHA-1 was computed over only the final chunk.
+// bug - pre-fix the stored SHA-1 was computed over only the final chunk.
 func TestFinishUpload_MultiRequest_Checksum(t *testing.T) {
 	store := newMockMetadataStore()
 	blob := newMockBlobStore()
@@ -250,7 +250,7 @@ func TestFinishUpload_MultiRequest_Checksum(t *testing.T) {
 		OwnerID:  "test-user-id",
 	}
 
-	// Request 1 — PATCH chunk1 on a fresh instance, then discarded (the HTTP
+	// Request 1 - PATCH chunk1 on a fresh instance, then discarded (the HTTP
 	// request ends; tusd does not retain the upload object).
 	u1, err := d.GetUpload(ctx, "sess-mr-1")
 	if err != nil {
@@ -260,7 +260,7 @@ func TestFinishUpload_MultiRequest_Checksum(t *testing.T) {
 		t.Fatalf("WriteChunk (req 1): %v", err)
 	}
 
-	// Request 2 — PATCH chunk2 completes the upload and triggers FinishUpload,
+	// Request 2 - PATCH chunk2 completes the upload and triggers FinishUpload,
 	// all on a brand-new instance (hasher reset), exactly as tusd does.
 	u2, err := d.GetUpload(ctx, "sess-mr-1")
 	if err != nil {
@@ -283,7 +283,7 @@ func TestFinishUpload_MultiRequest_Checksum(t *testing.T) {
 	node, _, _ := store.GetNode("space-1", nodeID)
 
 	// The blob that landed in S3 must be the FULL reassembled body (this was
-	// already correct pre-fix — the staging cache is offset-addressed).
+	// already correct pre-fix - the staging cache is offset-addressed).
 	if got := blob.blobs[BlobKey("space-1", "mr-blob")]; !bytes.Equal(got, full) {
 		t.Fatalf("stored blob = %d bytes, want %d (full body)", len(got), len(full))
 	}

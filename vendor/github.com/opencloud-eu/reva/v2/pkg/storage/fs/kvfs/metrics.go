@@ -48,7 +48,7 @@ var (
 	}, []string{"prefix"})
 
 	// MaxDeleteDepthGauge exports the effective recursive-delete depth
-	// bound per kvfs instance — same dead-config seam as
+	// bound per kvfs instance - same dead-config seam as
 	// MaxCASRetriesGauge: a scraped value diverging from the deployment
 	// setting means the env var is not reaching the driver.
 	MaxDeleteDepthGauge = promauto.NewGaugeVec(prometheus.GaugeOpts{
@@ -74,11 +74,42 @@ var (
 		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0},
 	}, []string{"bucket"})
 
-	// AuthoritativeReadTimeoutGauge exports the effective leader-read bound —
+	// KVAuthoritativeReadBytes counts the value bytes each leader read
+	// fetches. Children-map confirms fetch the whole map, so byte volume -
+	// not call count - is the leader-load signal there.
+	KVAuthoritativeReadBytes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kvfs_kv_authoritative_read_bytes_total",
+		Help: "Value bytes fetched by authoritative leader reads, by bucket.",
+	}, []string{"bucket"})
+
+	// AuthoritativeReadTimeoutGauge exports the effective leader-read bound -
 	// the dead-config seam, like kvfs_max_cas_retries.
 	AuthoritativeReadTimeoutGauge = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "kvfs_authoritative_read_timeout_seconds",
 		Help: "Effective authoritative leader-read timeout per kvfs instance (labeled by bucket prefix)",
+	}, []string{"prefix"})
+
+	// ListingEntriesAfterMarker counts entries a listing consumed after
+	// nats.go's count-based end marker: each one is an entry a
+	// marker-terminated listing would have missed.
+	ListingEntriesAfterMarker = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kvfs_kv_listing_entries_after_marker_total",
+		Help: "Entries consumed after the count-based end marker, by bucket.",
+	}, []string{"bucket"})
+
+	// ListingFollowerBehind counts listings whose consumer reported nothing
+	// pending while delivery was still below the leader's last subset
+	// sequence: the ordered consumer sat on a lagging replica.
+	ListingFollowerBehind = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kvfs_kv_listing_follower_behind_total",
+		Help: "Listings whose consumer reported nothing pending below the leader's last subset sequence, by bucket.",
+	}, []string{"bucket"})
+
+	// ListingTimeoutGauge exports the effective listing drain bound - the
+	// dead-config seam, like kvfs_max_cas_retries.
+	ListingTimeoutGauge = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "kvfs_listing_timeout_seconds",
+		Help: "Effective KV listing drain timeout per kvfs instance (labeled by bucket prefix)",
 	}, []string{"prefix"})
 
 	// KVOperationDuration observes the duration of NATS KV operations.
@@ -96,19 +127,19 @@ var (
 	}, []string{"op"})
 
 	// UploadInFlight tracks the number of currently active uploads.
-	// Per-pod-lifetime counter — increments on TUS session create, decrements
+	// Per-pod-lifetime counter - increments on TUS session create, decrements
 	// only on Finish/Terminate. Leaks on client-side aborts. Treat as a
 	// per-pod debugging hint; for authoritative state use OldestUploadAge or
 	// scan oc-uploads directly.
 	UploadInFlight = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "kvfs_upload_in_flight",
-		Help: "Number of uploads currently in progress (per-pod lifetime counter; may drift — see kvfs_oldest_upload_age_seconds)",
+		Help: "Number of uploads currently in progress (per-pod lifetime counter; may drift - see kvfs_oldest_upload_age_seconds)",
 	}, []string{"protocol"})
 
 	// OldestUploadAgeSeconds is the age of the oldest in-flight upload
 	// session, refreshed by the per-pod upload-staleness sampler. A
 	// growing value means TUS sessions are accumulating without being
-	// finished or reaped — usually a client-cancel leak. Labeled by
+	// finished or reaped - usually a client-cancel leak. Labeled by
 	// bucket prefix: every driver instance in the process runs its own
 	// sampler against the shared registry, so an unlabeled gauge would be
 	// overwritten by whichever instance ticked last, hiding the others.
@@ -218,6 +249,16 @@ var (
 		Help: "Total number of orphaned S3 blobs that would be deleted (dry-run mode)",
 	})
 
+	// GCCandidatesKept counts delete candidates the write-stability gate kept
+	// out of the delete loop: rebuild-caught = the one rebuild found a live
+	// reference; write-conflict-deferred = concurrent reference writes pushed
+	// the space's deletes to the next sweep. The prefix label keeps the
+	// instances of one process apart on the shared registry.
+	GCCandidatesKept = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kvfs_gc_delete_candidates_kept_total",
+		Help: "GC delete candidates kept by the write-stability gate, by bucket prefix and reason (rebuild-caught, write-conflict-deferred).",
+	}, []string{"prefix", "reason"})
+
 	// GCErrors counts errors encountered during GC runs.
 	GCErrors = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "kvfs_gc_errors_total",
@@ -241,7 +282,7 @@ var (
 
 	// GCOrphanProjectSpaces is the number of orphaned project/virtual spaces
 	// (dead owner) observed on the most recent sweep. These are SURFACED for
-	// manual review, never auto-deleted — deleting a shared space because its
+	// manual review, never auto-deleted - deleting a shared space because its
 	// owner was deprovisioned would destroy data the team still wants.
 	GCOrphanProjectSpaces = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "kvfs_gc_orphan_project_spaces",
@@ -251,7 +292,7 @@ var (
 	// GCIdentityReapingSkipped counts sweeps that skipped identity reaping
 	// because the user resolver was unavailable or returned an empty set.
 	// A non-zero rate means the safety guard fired (never delete on a
-	// transient/empty live-user list) — investigate the user API, not the GC.
+	// transient/empty live-user list) - investigate the user API, not the GC.
 	GCIdentityReapingSkipped = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "kvfs_gc_identity_reaping_skipped_total",
 		Help: "Total number of GC sweeps that skipped identity reaping (resolver error/empty)",
@@ -262,7 +303,7 @@ var (
 	// identity reaping (per-owner resolver RPC errors / ambiguous statuses,
 	// or a whole-lookup failure). Such owners are conservatively left un-reaped
 	// ("unknown → never reap"), so a persistently non-zero value means a
-	// degraded identity backend is silently suppressing orphan reaping — the
+	// degraded identity backend is silently suppressing orphan reaping - the
 	// gap that made per-owner failures invisible before this gauge existed. Set per sweep
 	// (0 on a clean sweep) by the resolver-enabled instance only; the
 	// storage-system instance has a nil resolver and never writes it.
@@ -318,5 +359,71 @@ var (
 	GCCorruptUploadsReaped = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "kvfs_gc_corrupt_uploads_reaped_total",
 		Help: "Total unparseable upload entries reaped by GC after exceeding the session TTL",
+	})
+
+	// UploadsUndecodableSkipped counts uploads-bucket entries a per-space
+	// listing skipped because their value no longer unmarshals, by bucket.
+	// The listing stays usable; the corrupt reaper removes such entries
+	// after the session TTL.
+	UploadsUndecodableSkipped = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kvfs_kv_uploads_undecodable_skipped_total",
+		Help: "Undecodable upload entries skipped by per-space upload listings, by bucket",
+	}, []string{"bucket"})
+
+	// MultipartAbortFailures counts S3 multipart aborts that failed at a
+	// site which goes on without them, by site. The parts outlive the
+	// session invisibly to the blob listings, so the count is the only
+	// trace.
+	MultipartAbortFailures = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kvfs_multipart_abort_failures_total",
+		Help: "S3 multipart abort failures at sites that continue without the abort, by site",
+	}, []string{"site"})
+
+	// GCRootlessSpaces counts space entries the sweep found without a root
+	// node: a teardown that failed after the root delete. Such an entry is
+	// hidden from space listings and blocks its owner's next CreateHome.
+	GCRootlessSpaces = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kvfs_gc_rootless_spaces_total",
+		Help: "Space entries found without a root node by the GC sweep",
+	})
+
+	// GCRootlessSpacesRepaired counts root-less space entries whose
+	// teardown the sweep completed (contents, then the entry) once the
+	// entry was older than the age cutoff.
+	GCRootlessSpacesRepaired = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kvfs_gc_rootless_spaces_repaired_total",
+		Help: "Root-less space entries whose teardown the GC sweep completed",
+	})
+
+	// GCUploadSessionsAbandoned counts expired sessions dropped because their
+	// multipart abort kept failing past the give-up bound. Each one leaves S3
+	// parts behind that the runbook's manual abort has to clear.
+	GCUploadSessionsAbandoned = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kvfs_gc_upload_sessions_abandoned_total",
+		Help: "Expired upload sessions dropped after their multipart abort kept failing past the give-up bound; their S3 parts remain for manual cleanup.",
+	})
+
+	// GCUploadReapRuns counts the between-sweeps upload reap ticks per
+	// instance: ok, lock_held (another holder had the sweep lease) or error
+	// (the tick could not take or keep the lease, or list the bucket).
+	// newBlobGC pre-initialises every outcome so a quiet one scrapes as zero.
+	GCUploadReapRuns = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kvfs_gc_upload_reap_runs_total",
+		Help: "Upload reap ticks per kvfs instance, by bucket prefix and outcome (ok, lock_held, error).",
+	}, []string{"prefix", "outcome"})
+
+	// EnsureReplicasFailures counts bucket replica upgrades NewKVStore could
+	// not apply: a non-zero value means a bucket still runs below the
+	// configured nats_replicas.
+	EnsureReplicasFailures = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kvfs_kv_ensure_replicas_failures_total",
+		Help: "KV bucket replica upgrades that failed at driver start, by bucket.",
+	}, []string{"bucket"})
+
+	// GCRunBlobsScanned adds each run's scanned count at its completion,
+	// beside the run duration; the per-blob counter above moves during a run.
+	GCRunBlobsScanned = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kvfs_gc_run_blobs_scanned_total",
+		Help: "S3 blobs scanned by garbage collection, added per completed run.",
 	})
 )

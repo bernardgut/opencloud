@@ -88,7 +88,7 @@ func defaultNATSCacheOpts() natsStreamUploadCacheOptions {
 		Storage:       "file",
 		Replicas:      1,
 		MaxAge:        1 * time.Hour,
-		MaxBytes:      64 * 1024 * 1024, // 64 MiB — plenty for tests
+		MaxBytes:      64 * 1024 * 1024, // 64 MiB - plenty for tests
 		MaxChunkBytes: 1024,             // small chunk size to exercise splitting
 	}
 }
@@ -178,7 +178,7 @@ func TestNATSStreamUploadCache_MultipleAppends(t *testing.T) {
 
 // TestNATSStreamUploadCache_SplitsLargeAppend verifies that a single
 // Append call larger than MaxChunkBytes gets split into multiple internal
-// publishes — the Reader must reassemble them in the right order with no
+// publishes - the Reader must reassemble them in the right order with no
 // data loss.
 func TestNATSStreamUploadCache_SplitsLargeAppend(t *testing.T) {
 	js := embeddedNATS(t)
@@ -250,7 +250,7 @@ func TestNATSStreamUploadCache_CrossPod(t *testing.T) {
 		t.Errorf("cacheB sees size=%d, want %d (A's chunk should be visible)", size, len(chunkA))
 	}
 
-	// Pod B appends at the size pod A left behind — the TUS handler always
+	// Pod B appends at the size pod A left behind - the TUS handler always
 	// supplies offset == current size (see the UploadCache contract).
 	if _, err := cacheB.Append("xpod", size, bytes.NewReader(chunkB)); err != nil {
 		t.Fatalf("cacheB.Append: %v", err)
@@ -330,7 +330,7 @@ func TestNATSStreamUploadCache_OffsetHeaderEncoding(t *testing.T) {
 		t.Fatalf("new: %v", err)
 	}
 
-	// Append 30 bytes in one call — split into 4 messages (8+8+8+6).
+	// Append 30 bytes in one call - split into 4 messages (8+8+8+6).
 	body := bytes.Repeat([]byte("A"), 30)
 	if _, err := cache.Append("offset-test", 0, bytes.NewReader(body)); err != nil {
 		t.Fatalf("Append: %v", err)
@@ -372,7 +372,7 @@ func TestNATSStreamUploadCache_ReaderOnEmpty(t *testing.T) {
 // TestNATSStreamUploadCache_AppendHonorsCallerOffset proves Append stamps the
 // Upload-Offset header from the caller-supplied offset rather than re-probing
 // Size() internally. Appending at a non-zero offset on a fresh session (where
-// a Size() re-probe would read 0) must make Size() report offset+len — only
+// a Size() re-probe would read 0) must make Size() report offset+len - only
 // possible if the passed offset drove the header. This guards the hot-path
 // optimisation that dropped the per-chunk GetLastMsg round-trip.
 func TestNATSStreamUploadCache_AppendHonorsCallerOffset(t *testing.T) {
@@ -393,7 +393,7 @@ func TestNATSStreamUploadCache_AppendHonorsCallerOffset(t *testing.T) {
 		t.Fatalf("Size: %v", err)
 	}
 	if want := off + int64(len(data)); size != want {
-		t.Fatalf("Size=%d, want %d (caller offset not honoured — Append may be re-probing)", size, want)
+		t.Fatalf("Size=%d, want %d (caller offset not honoured - Append may be re-probing)", size, want)
 	}
 }
 
@@ -572,5 +572,118 @@ func TestNATSStreamUploadCache_UpdateStreamFailureLogsWarning(t *testing.T) {
 	}
 	if !strings.Contains(out, `"level":"warn"`) {
 		t.Fatalf("expected warn level, got: %q", out)
+	}
+}
+
+// publishStaged writes one raw staged message with an arbitrary Upload-Offset
+// header, bypassing Append to script inconsistent stagings.
+func publishStaged(t *testing.T, js nats.JetStreamContext, subjectPrefix, sessionID string, offset int64, data []byte) {
+	t.Helper()
+	msg := &nats.Msg{
+		Subject: subjectPrefix + "." + sessionID,
+		Data:    data,
+		Header:  nats.Header{},
+	}
+	msg.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+	if _, err := js.PublishMsg(msg); err != nil {
+		t.Fatalf("PublishMsg: %v", err)
+	}
+}
+
+// A staging whose Upload-Offset headers do not line up contiguously from zero
+// does not hold the body the probe declared. The Reader must fail the pipe
+// naming expected/got - never deliver a partial or padded body as success.
+func TestNATSStreamUploadCache_ReaderRejectsNonContiguousStaging(t *testing.T) {
+	type staged struct {
+		offset int64
+		data   []byte
+	}
+	cases := []struct {
+		name    string
+		msgs    []staged
+		errFrag string
+	}{
+		{
+			// The probe's last message regressed to offset 0: the loop exits
+			// after the first message with 21 of the 41 staged bytes delivered.
+			name:    "regressed final message",
+			msgs:    []staged{{0, bytes.Repeat([]byte("A"), 21)}, {0, bytes.Repeat([]byte("B"), 20)}},
+			errFrag: "delivered 21 bytes, probe declared 20",
+		},
+		{
+			name:    "mid-stream regression",
+			msgs:    []staged{{0, bytes.Repeat([]byte("A"), 21)}, {20, bytes.Repeat([]byte("B"), 20)}},
+			errFrag: `expected offset 21, got "20"`,
+		},
+		{
+			name:    "gap",
+			msgs:    []staged{{0, bytes.Repeat([]byte("A"), 21)}, {25, bytes.Repeat([]byte("B"), 16)}},
+			errFrag: `expected offset 21, got "25"`,
+		},
+	}
+
+	// Keeps the loud-failure path fast if a case ends in the idle-timeout
+	// branch instead of a contiguity verdict.
+	oldIdle := uploadCacheIdleTimeout
+	uploadCacheIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { uploadCacheIdleTimeout = oldIdle })
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			js := embeddedNATS(t)
+			opts := defaultNATSCacheOpts()
+			cache, err := newNATSStreamUploadCache(js, opts, nopCacheLogger())
+			if err != nil {
+				t.Fatalf("new: %v", err)
+			}
+			sess := "inconsistent-" + strconv.Itoa(i)
+			for _, m := range tc.msgs {
+				publishStaged(t, js, opts.SubjectPrefix, sess, m.offset, m.data)
+			}
+
+			r, err := cache.Reader(sess)
+			if err != nil {
+				t.Fatalf("Reader: %v", err)
+			}
+			defer r.Close()
+			got, err := io.ReadAll(r)
+			if err == nil {
+				t.Fatalf("ReadAll = (%d bytes, nil) on an inconsistent staging, want a loud contiguity failure", len(got))
+			}
+			if !strings.Contains(err.Error(), "not contiguous") {
+				t.Fatalf("error %q lacks the contiguity signal", err)
+			}
+			if !strings.Contains(err.Error(), tc.errFrag) {
+				t.Fatalf("error %q does not name expected/got (%q)", err, tc.errFrag)
+			}
+		})
+	}
+}
+
+// The sampler must keep refreshing the gauges when the bucket holds an
+// undecodable session: the strict typed listing fails whole on one corrupt
+// entry, freezing the gauges exactly when a stuck upload should be visible.
+func TestSampleUploadAgeToleratesCorruptSession(t *testing.T) {
+	store := newTestKVStore(t)
+	ttl := int64(uploadSessionTTL.Seconds())
+	if err := store.PutUpload(&UploadSession{ID: "live-sess", SpaceID: "sp", Expires: time.Now().Unix() + ttl - 7200}); err != nil {
+		t.Fatalf("PutUpload: %v", err)
+	}
+	// A value that does not unmarshal as UploadSession; the raw write lands
+	// in the bucket the way real corruption would.
+	if _, err := store.uploads.Put("corrupt-sess", []byte{0x01}); err != nil {
+		t.Fatalf("raw Put: %v", err)
+	}
+
+	log := zerolog.Nop()
+	d := &kvfsDriver{store: store, opts: &Options{BucketPrefix: "sampler-tol"}, log: &log}
+	d.sampleUploadAge()
+
+	pfx := map[string]string{"prefix": "sampler-tol"}
+	if v := getGaugeValue(t, "kvfs_upload_sessions_total", pfx); v != 2 {
+		t.Fatalf("sessions_total = %v, want 2 (live + undecodable)", v)
+	}
+	if v := getGaugeValue(t, "kvfs_oldest_upload_age_seconds", pfx); v < 7100 || v > 7400 {
+		t.Fatalf("oldest_age = %v, want ~7200 from the live session", v)
 	}
 }

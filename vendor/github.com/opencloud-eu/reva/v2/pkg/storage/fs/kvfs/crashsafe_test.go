@@ -74,7 +74,7 @@ func TestCrashSafe_Upload_SimpleCommitsAfterCancel(t *testing.T) {
 	}
 	children, _, _ := store.GetChildren("s1", "root")
 	if _, exists := children["newfile.txt"]; !exists {
-		t.Error("file node not committed — Upload was interrupted by canceled ctx")
+		t.Error("file node not committed - Upload was interrupted by canceled ctx")
 	}
 }
 
@@ -104,7 +104,7 @@ func TestCrashSafe_Move_CompletesAfterCancel(t *testing.T) {
 	// risk surface, guarded by the detached commit ctx).
 	oldChildren, _, _ := store.GetChildren("s1", "da")
 	if _, exists := oldChildren["file.txt"]; exists {
-		t.Error("file still listed in OLD parent after Move — Move atomicity broken")
+		t.Error("file still listed in OLD parent after Move - Move atomicity broken")
 	}
 	newChildren, _, _ := store.GetChildren("s1", "db")
 	if newChildren["file.txt"] != "f1" {
@@ -195,13 +195,13 @@ func TestCrashSafe_PurgeRecycleItem_CompletesAfterCancel(t *testing.T) {
 	}
 
 	// Trash entry should be gone.
-	if _, err := store.GetTrash("s1", "trash-key-1"); err == nil {
+	if _, _, err := store.GetTrash("s1", "trash-key-1"); err == nil {
 		t.Error("trash entry still present after Purge")
 	}
 	// S3 blob should be gone (the blob.Delete call uses commitCtx and must
 	// run; if it short-circuited on ctx-cancel the blob would survive).
 	if _, exists := blob.blobs[BlobKey("s1", "old-blob")]; exists {
-		t.Error("blob still present in S3 after Purge — blob.Delete was interrupted by canceled ctx")
+		t.Error("blob still present in S3 after Purge - blob.Delete was interrupted by canceled ctx")
 	}
 }
 
@@ -243,8 +243,8 @@ func TestCrashSafe_RestoreRecycleItem_CompletesAfterCancel(t *testing.T) {
 		t.Error("file not re-added to parent after Restore")
 	}
 	// Trash entry should be gone (the "still in trash AND restored" leak guard).
-	if _, err := store.GetTrash("s1", "restore-key-1"); err == nil {
-		t.Error("trash entry still present after Restore — restore-trash atomicity broken")
+	if _, _, err := store.GetTrash("s1", "restore-key-1"); err == nil {
+		t.Error("trash entry still present after Restore - restore-trash atomicity broken")
 	}
 }
 

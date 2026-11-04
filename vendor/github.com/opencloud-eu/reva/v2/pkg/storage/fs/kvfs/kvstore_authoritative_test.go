@@ -18,8 +18,8 @@ package kvfs
 // Tests for the authoritative leader read confirming direct KV misses. A
 // wrapper over the interface-typed KV handles simulates a replica whose
 // materialized view trails a just-acknowledged write: its Get answers
-// not-found (or a stale map) while the embedded server's stream — what the
-// leader read asks — already holds the key.
+// not-found (or a stale map) while the embedded server's stream - what the
+// leader read asks - already holds the key.
 
 import (
 	"context"
@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 func newTestKVStore(t *testing.T) *KVStore {
@@ -283,6 +284,100 @@ func TestAuthoritativeReadPassesPerCallBound(t *testing.T) {
 	}
 }
 
+// A leader read that never gets an answer must return within the CONFIGURED
+// bound: the per-call MaxWait value, not merely some MaxWait. A subscriber
+// that swallows requests on an alternate API prefix pends every call until
+// the client-side wait fires - the leaderless-stream shape.
+func TestAuthoritativeReadBlockedFailsWithinBound(t *testing.T) {
+	s := newTestKVStore(t)
+	sub, err := s.conn.Subscribe("blackhole.>", func(*nats.Msg) {})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	blackhole, err := s.conn.JetStream(nats.APIPrefix("blackhole"), nats.MaxWait(30*time.Second))
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	s.js = blackhole
+	s.authReadTimeout = 200 * time.Millisecond
+
+	start := time.Now()
+	_, _, _, err = s.getLastAuthoritative(s.nodes, nodeKey("sp", "blocked"))
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("blocked leader read returned nil error, want a loud timeout")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("blocked leader read returned after %v, want the 200ms bound (neither a fixed 1 s nor the shared 30 s wait may govern it)", elapsed)
+	}
+}
+
+// kvfs_kv_authoritative_read_bytes_total adds the decoded value length of
+// each leader read: the whole children map on a one-name confirm, nothing
+// for a miss or a tombstone.
+func TestAuthoritativeReadBytes_CountDecodedValueLength(t *testing.T) {
+	s := newTestKVStore(t)
+	nodesBucket := s.nodes.Bucket()
+	childrenBucket := s.children.Bucket()
+	val := func(b string) float64 {
+		return getCounterValue(t, "kvfs_kv_authoritative_read_bytes_total", map[string]string{"bucket": b})
+	}
+
+	n := &NodeEntry{ID: "n1", SpaceID: "sp", ParentID: "sp", Name: "x", Type: NodeTypeFile, Size: 7}
+	if err := s.PutNode(n, 0); err != nil {
+		t.Fatalf("PutNode: %v", err)
+	}
+	enc, err := msgpack.Marshal(n)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	before := val(nodesBucket)
+	if _, ok, err := s.GetNodeAuthoritative("sp", "n1"); err != nil || !ok {
+		t.Fatalf("GetNodeAuthoritative: ok=%v err=%v", ok, err)
+	}
+	if d := val(nodesBucket) - before; d != float64(len(enc)) {
+		t.Errorf("found node: delta = %v, want the value length %d", d, len(enc))
+	}
+
+	cm := ChildMap{}
+	for i := 0; i < 500; i++ {
+		cm[fmt.Sprintf("name-%03d-padding", i)] = "id-padding-0123456789"
+	}
+	if err := s.PutChildren("sp", "dir", cm, 0); err != nil {
+		t.Fatalf("PutChildren: %v", err)
+	}
+	cenc, err := msgpack.Marshal(cm)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	before = val(childrenBucket)
+	if _, _, err := s.ConfirmChildAuthoritative("sp", "dir", "zz-absent"); err != nil {
+		t.Fatalf("ConfirmChildAuthoritative: %v", err)
+	}
+	if d := val(childrenBucket) - before; d != float64(len(cenc)) {
+		t.Errorf("children confirm: delta = %v, want the whole map length %d", d, len(cenc))
+	}
+
+	before = val(nodesBucket)
+	if _, ok, err := s.GetNodeAuthoritative("sp", "never-written"); err != nil || ok {
+		t.Fatalf("absent: ok=%v err=%v", ok, err)
+	}
+	if d := val(nodesBucket) - before; d != 0 {
+		t.Errorf("absent key: delta = %v, want 0", d)
+	}
+	if err := s.DeleteNode("sp", "n1"); err != nil {
+		t.Fatalf("DeleteNode: %v", err)
+	}
+	before = val(nodesBucket)
+	if _, ok, err := s.GetNodeAuthoritative("sp", "n1"); err != nil || ok {
+		t.Fatalf("tombstone: ok=%v err=%v", ok, err)
+	}
+	if d := val(nodesBucket) - before; d != 0 {
+		t.Errorf("tombstone: delta = %v, want 0 (headers are not value bytes)", d)
+	}
+}
+
 func TestAuthoritativeReadErrorPropagates(t *testing.T) {
 	s := newTestKVStore(t)
 	if err := s.PutUpload(&UploadSession{ID: "sess-3"}); err != nil {
@@ -301,7 +396,7 @@ func TestAuthoritativeReadErrorPropagates(t *testing.T) {
 }
 
 // staleResolveStore serves a children map without the name on the normal read
-// and the fresh map on the authoritative read — the stale-but-present case a
+// and the fresh map on the authoritative read - the stale-but-present case a
 // KV miss never covers.
 type staleResolveStore struct {
 	MetadataStore

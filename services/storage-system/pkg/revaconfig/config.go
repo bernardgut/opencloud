@@ -117,7 +117,7 @@ func StorageSystemFromStruct(cfg *config.Config) map[string]any {
 				"dataprovider": map[string]any{
 					"prefix":  "data",
 					"driver":  cfg.Driver,
-					"drivers": metadataDrivers(localEndpoint, cfg),
+					"drivers": withoutGC(metadataDrivers(localEndpoint, cfg)),
 					"data_txs": map[string]any{
 						"simple": map[string]any{
 							"cache_store":    "noop",
@@ -189,6 +189,7 @@ func metadataDrivers(localEndpoint string, cfg *config.Config) map[string]any {
 		"children_max_value_size":    cfg.Drivers.KVFS.ChildrenMaxValueSize,
 		"max_cas_retries":            cfg.Drivers.KVFS.MaxCASRetries,
 		"authoritative_read_timeout": cfg.Drivers.KVFS.AuthoritativeReadTimeout,
+		"listing_timeout":            cfg.Drivers.KVFS.ListingTimeout,
 		"max_delete_depth":           cfg.Drivers.KVFS.MaxDeleteDepth,
 		"disable_versioning":         true,
 		// The system instance has its own uploads bucket and blob
@@ -200,6 +201,8 @@ func metadataDrivers(localEndpoint string, cfg *config.Config) map[string]any {
 		"gc_dry_run":      cfg.Drivers.KVFS.GCDryRun,
 		"gc_min_age":      cfg.Drivers.KVFS.GCMinAge,
 		"gc_run_on_start": cfg.Drivers.KVFS.GCRunOnStart,
+		// Upload sessions are reaped between GC cycles on their own ticker.
+		"gc_upload_reap_interval": cfg.Drivers.KVFS.GCUploadReapInterval,
 	}
 
 	return map[string]any{
@@ -207,4 +210,15 @@ func metadataDrivers(localEndpoint string, cfg *config.Config) map[string]any {
 		"decomposed": decomposedCfg,
 		"kvfs":       kvfsCfg,
 	}
+}
+
+// withoutGC disables the GC loop on the kvfs map of the data provider's
+// drivers: the process builds the driver twice, and only the storage
+// provider's instance sweeps.
+func withoutGC(drivers map[string]any) map[string]any {
+	if kvfs, ok := drivers["kvfs"].(map[string]any); ok {
+		kvfs["gc_enabled"] = false
+		kvfs["gc_run_on_start"] = false
+	}
+	return drivers
 }

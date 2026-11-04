@@ -13,13 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Authoritative leader reads: the single deterministic STREAM.MSG.GET that
-// confirms a direct KV read's miss against the stream leader.
+// GC metadata reconcilers: crash-residue repair whose destructive verdicts
+// are confirmed at the stream leader (see README section 9.1). Every listing,
+// leader-confirm or write failure is counted on the run and in GCErrors.
 
 package kvfs
-
-// GC metadata reconcilers: crash-residue repair whose destructive verdicts
-// are confirmed at the stream leader (see README section 9.1).
 
 import (
 	"context"
@@ -43,13 +41,13 @@ import (
 //
 // Best-effort interim safety net until a proper Move journal / WAL lands.
 // Honors the GC dry-run flag.
-func (gc *blobGC) reconcileChildren(ctx context.Context, spaceID string) int {
+func (gc *blobGC) reconcileChildren(ctx context.Context, spaceID string, result *GCResult) int {
 	if ctx.Err() != nil {
 		return 0 // sweep lease lost: no destructive repair without the fence
 	}
 	nodes, err := gc.store.ListNodesBySpace(spaceID)
 	if err != nil {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: reconcileChildren: list nodes failed")
+		gc.countError(result, err, "gc: reconcileChildren: list nodes failed; skipping the space this cycle", "space_id", spaceID)
 		return 0
 	}
 
@@ -72,6 +70,7 @@ func (gc *blobGC) reconcileChildren(ctx context.Context, spaceID string) int {
 		}
 		children, rev, err := gc.store.GetChildren(spaceID, parentID)
 		if err != nil {
+			gc.countError(result, err, "gc: reconcileChildren: children read failed; skipping the parent this cycle", "parent_id", parentID)
 			continue
 		}
 		dirty := false
@@ -84,11 +83,7 @@ func (gc *blobGC) reconcileChildren(ctx context.Context, spaceID string) int {
 			// not residue: only the leader can confirm the removal premise.
 			node, found, err := gc.store.GetNodeAuthoritative(spaceID, childID)
 			if err != nil {
-				gc.log.Warn().Err(err).
-					Str("space_id", spaceID).
-					Str("child_id", childID).
-					Msg("gc: reconcileChildren: leader confirm failed; keeping the entry this cycle")
-				GCErrors.Inc()
+				gc.countError(result, err, "gc: reconcileChildren: leader confirm failed; keeping the entry this cycle", "child_id", childID)
 				continue
 			}
 			if found && node.ParentID == parentID {
@@ -133,10 +128,7 @@ func (gc *blobGC) reconcileChildren(ctx context.Context, spaceID string) int {
 		}
 		if dirty {
 			if err := gc.store.PutChildren(spaceID, parentID, children, rev); err != nil {
-				gc.log.Warn().Err(err).
-					Str("space_id", spaceID).
-					Str("parent_id", parentID).
-					Msg("gc: reconcileChildren: PutChildren failed; skipping this parent for the cycle")
+				gc.countError(result, err, "gc: reconcileChildren: PutChildren failed; skipping this parent for the cycle", "parent_id", parentID)
 			}
 		}
 	}
@@ -157,13 +149,13 @@ func (gc *blobGC) reconcileChildren(ctx context.Context, spaceID string) int {
 //
 // Resolution: the node is live and reachable; the trash entry is stale.
 // Honors the GC dry-run flag.
-func (gc *blobGC) reconcileTrash(ctx context.Context, spaceID string, cutoff time.Time) int {
+func (gc *blobGC) reconcileTrash(ctx context.Context, spaceID string, cutoff time.Time, result *GCResult) int {
 	if ctx.Err() != nil {
 		return 0 // sweep lease lost: no destructive repair without the fence
 	}
 	nodes, err := gc.store.ListNodesBySpace(spaceID)
 	if err != nil {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: reconcileTrash: list nodes failed")
+		gc.countError(result, err, "gc: reconcileTrash: list nodes failed; skipping the space this cycle", "space_id", spaceID)
 		return 0
 	}
 
@@ -180,6 +172,9 @@ func (gc *blobGC) reconcileTrash(ctx context.Context, spaceID string, cutoff tim
 		}
 		children, _, err := gc.store.GetChildren(spaceID, n.ID)
 		if err != nil {
+			// An unread map leaves its children unreachable here, so their
+			// trash entries stay; the leader confirm never runs for them.
+			gc.countError(result, err, "gc: reconcileTrash: children read failed; its entries are kept this cycle", "parent_id", n.ID)
 			continue
 		}
 		for _, childID := range children {
@@ -189,7 +184,7 @@ func (gc *blobGC) reconcileTrash(ctx context.Context, spaceID string, cutoff tim
 
 	trash, err := gc.store.ListTrash(spaceID)
 	if err != nil {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: reconcileTrash: list trash failed")
+		gc.countError(result, err, "gc: reconcileTrash: list trash failed; skipping the space this cycle", "space_id", spaceID)
 		return 0
 	}
 
@@ -215,9 +210,7 @@ func (gc *blobGC) reconcileTrash(ctx context.Context, spaceID string, cutoff tim
 		// reachability at the leader before removing the entry.
 		leaderNode, found, err := gc.store.GetNodeAuthoritative(spaceID, t.NodeID)
 		if err != nil {
-			gc.log.Warn().Err(err).Str("space_id", spaceID).Str("node_id", t.NodeID).
-				Msg("gc: reconcileTrash: leader confirm failed; keeping the entry this cycle")
-			GCErrors.Inc()
+			gc.countError(result, err, "gc: reconcileTrash: leader confirm failed; keeping the entry this cycle", "node_id", t.NodeID)
 			continue
 		}
 		if !found {
@@ -225,16 +218,14 @@ func (gc *blobGC) reconcileTrash(ctx context.Context, spaceID string, cutoff tim
 		}
 		childID, reach, err := gc.store.ConfirmChildAuthoritative(spaceID, leaderNode.ParentID, leaderNode.Name)
 		if err != nil {
-			gc.log.Warn().Err(err).Str("space_id", spaceID).Str("node_id", t.NodeID).
-				Msg("gc: reconcileTrash: leader reachability confirm failed; keeping the entry this cycle")
-			GCErrors.Inc()
+			gc.countError(result, err, "gc: reconcileTrash: leader reachability confirm failed; keeping the entry this cycle", "node_id", t.NodeID)
 			continue
 		}
 		if !reach || childID != t.NodeID {
 			continue // not reachable at the leader: keep the trash entry
 		}
 		node = leaderNode
-		// Node is live AND reachable at the leader — trash entry is stale.
+		// Node is live AND reachable at the leader - trash entry is stale.
 		if gc.opts.GCDryRun {
 			gc.log.Info().
 				Str("space_id", spaceID).
@@ -246,11 +237,9 @@ func (gc *blobGC) reconcileTrash(ctx context.Context, spaceID string, cutoff tim
 			GCTrashReconciled.Inc()
 			continue
 		}
-		if err := gc.store.DeleteTrash(spaceID, t.Key); err != nil {
-			gc.log.Warn().Err(err).
-				Str("space_id", spaceID).
-				Str("trash_key", t.Key).
-				Msg("gc: reconcileTrash: DeleteTrash failed; skipping this entry")
+		// Unconditional: the leader confirm above is the verdict, not a revision.
+		if err := gc.store.DeleteTrash(spaceID, t.Key, 0); err != nil {
+			gc.countError(result, err, "gc: reconcileTrash: DeleteTrash failed; skipping this entry", "trash_key", t.Key)
 			continue
 		}
 		reconciled++
@@ -264,4 +253,13 @@ func (gc *blobGC) reconcileTrash(ctx context.Context, spaceID string, cutoff tim
 	}
 
 	return reconciled
+}
+
+// countError records one reconciler failure: a warning with its context, the
+// GCErrors counter and the run's Errors. A failed step proves nothing, so the
+// caller keeps the entry or skips the scope for the cycle.
+func (gc *blobGC) countError(result *GCResult, err error, msg, key, value string) {
+	gc.log.Warn().Err(err).Str(key, value).Msg(msg)
+	GCErrors.Inc()
+	result.Errors++
 }

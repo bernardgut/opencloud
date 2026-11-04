@@ -58,7 +58,7 @@ type commitFileParams struct {
 const emptyChecksum = "sha1:da39a3ee5e6b4b0d3255bfef95601890afd80709"
 
 // reapTUSSibling deletes the TUS session minted alongside a simple upload:
-// once the simple commit has an outcome — success or refusal — the sibling
+// once the simple commit has an outcome - success or refusal - the sibling
 // can never be used. Best-effort: DeleteUpload tolerates a missing key, and
 // on failure the TTL reaper still collects it.
 func (d *kvfsDriver) reapTUSSibling(sessionID string) {
@@ -66,7 +66,7 @@ func (d *kvfsDriver) reapTUSSibling(sessionID string) {
 		return
 	}
 	if delErr := d.store.DeleteUpload(sessionID); delErr != nil {
-		d.log.Warn().Err(delErr).Str("session_id", sessionID).Msg("Upload: failed to reap sibling TUS session — leaving for the TTL reaper")
+		d.log.Warn().Err(delErr).Str("session_id", sessionID).Msg("Upload: failed to reap sibling TUS session - leaving for the TTL reaper")
 		return
 	}
 	UploadInFlight.WithLabelValues("tus").Dec()
@@ -195,7 +195,7 @@ func (d *kvfsDriver) Upload(ctx context.Context, req storage.UploadRequest, uff 
 	blobID := uuid.New().String()
 
 	// Detached commit context: from blob upload through commitFileNode,
-	// the request ctx must not be allowed to cancel mid-operation —
+	// the request ctx must not be allowed to cancel mid-operation -
 	// see [kvfsDriver.commitPhase].
 	commitCtx, cancel := d.commitPhase(ctx)
 	defer cancel()
@@ -235,7 +235,7 @@ func (d *kvfsDriver) Upload(ctx context.Context, req storage.UploadRequest, uff 
 		// commitCtx so this cleanup isn't itself short-circuited by a
 		// canceled request ctx.
 		if delErr := d.blob.Delete(commitCtx, BlobKey(spaceID, blobID)); delErr != nil {
-			d.log.Warn().Err(delErr).Str("blob_id", blobID).Msg("Upload: rollback blob delete failed — leaving for GC")
+			d.log.Warn().Err(delErr).Str("blob_id", blobID).Msg("Upload: rollback blob delete failed - leaving for GC")
 		}
 		// Final refusals reap the sibling; transient failures keep it for
 		// the client's retry. Aborted covers If-Match losers and lock-id
@@ -250,7 +250,7 @@ func (d *kvfsDriver) Upload(ctx context.Context, req storage.UploadRequest, uff 
 	}
 
 	// The simple commit succeeded, so the TUS session minted by the same
-	// InitiateUpload will never be used — reap it now instead of leaving
+	// InitiateUpload will never be used - reap it now instead of leaving
 	// it for the TTL reaper.
 	d.reapTUSSibling(params.TUSSibling)
 
@@ -265,7 +265,7 @@ func (d *kvfsDriver) Upload(ctx context.Context, req storage.UploadRequest, uff 
 	})
 
 	// GetNode confirms any direct-read miss with one authoritative leader
-	// read, so a not-found here is real — no retry needed to shield the
+	// read, so a not-found here is real - no retry needed to shield the
 	// ResourceInfo below from replica lag.
 	node, _, err := d.store.GetNode(spaceID, nodeID)
 	if err != nil {
@@ -286,11 +286,12 @@ func (d *kvfsDriver) commitFileNode(ctx context.Context, p commitFileParams) (st
 	}
 
 	// First decide: overwrite of an existing entry, or create of a new one?
-	// We probe the children map once; the overwrite path still uses a node-CAS
-	// retry loop (it must touch a specific existing node revision). The create
-	// path delegates to applyChildIntent which handles the children-map CAS
-	// internally with merge-on-conflict, so concurrent same-parent uploads no
-	// longer thrash on a full re-read of the children map.
+	// The probe is a direct read that can lag, so the create path's CAS add is
+	// collision-checked: a name already held by another node aborts with
+	// errChildExists and the commit reroutes to the overwrite path, which
+	// keeps the replaced content as a version instead of orphaning its node.
+	// The overwrite path CAS-updates the specific existing node; the create
+	// path delegates the children-map CAS to applyChildIntent.
 
 	children, _, err := d.store.GetChildren(p.SpaceID, p.ParentID)
 	if err != nil {
@@ -298,110 +299,13 @@ func (d *kvfsDriver) commitFileNode(ctx context.Context, p commitFileParams) (st
 	}
 
 	if existingID, exists := children[p.Name]; exists {
-		// Idempotency guard: when a prior FinishUpload committed but the
-		// HTTP response was lost (504), the client retries with a new
-		// session carrying the old If-Match etag. The node's etag moved
-		// forward so the precondition check would fail. Detect by content
-		// identity: same checksum + size means the desired state is
-		// already achieved. Return success without re-versioning or
-		// re-propagating tree size.
-		if p.IfMatchEtag != "" && p.Checksum != "" {
-			if node, _, err := d.store.GetNode(p.SpaceID, existingID); err == nil {
-				if !etagMatches(p.IfMatchEtag, node.ETag) &&
-					node.Checksum == p.Checksum &&
-					node.Size == p.Size {
-					IdempotentOverwriteDetected.Inc()
-					d.log.Info().
-						Str("node_id", existingID).
-						Str("checksum", p.Checksum).
-						Int64("size", p.Size).
-						Str("stale_etag", p.IfMatchEtag).
-						Str("current_etag", node.ETag).
-						Msg("kvfs: idempotent overwrite — content already matches")
-					return existingID, nil
-				}
-			}
-		}
-
-		// Overwrite path: CAS-update the existing node; its children map is unchanged.
-		// An attempt keeps the head it meets as a version unless the previous attempt
-		// met the same content, so a CAS retry also keeps a racing writer's content.
-		metBlob := ""
-		snapshotted := false
-		var sizeDelta int64
-		if err := d.casRetryLoop("upload", func() error {
-			existingNode, nodeRev, err := d.store.GetNode(p.SpaceID, existingID)
-			if err != nil {
-				return err
-			}
-			if existingNode.Type != NodeTypeFile {
-				return errtypes.PreconditionFailed("kvfs: the upload target is a folder")
-			}
-
-			if p.IfMatchEtag != "" && !etagMatches(p.IfMatchEtag, existingNode.ETag) {
-				return errtypes.Aborted("if-match etag mismatch")
-			}
-			if err := checkLockID(p.LockID, existingNode); err != nil {
-				return err
-			}
-
-			if !d.opts.DisableVersioning && existingNode.BlobID != "" && existingNode.BlobID != metBlob {
-				version := &VersionEntry{
-					Key:      uuid.New().String(),
-					NodeID:   existingID,
-					SpaceID:  p.SpaceID,
-					BlobID:   existingNode.BlobID,
-					BlobSize: existingNode.BlobSize,
-					MTime:    existingNode.MTime,
-					ETag:     existingNode.ETag,
-					Size:     existingNode.Size,
-					Checksum: existingNode.Checksum,
-
-					// Taken after reading the head, so it sorts after the version the head's writer kept.
-					SnapshotTime: time.Now().UnixNano(),
-				}
-				if err := d.store.PutVersion(version); err != nil {
-					if p.RequireSnapshot {
-						return errors.Wrap(err, "kvfs: failed to keep the replaced content as a version")
-					}
-					d.log.Warn().Err(err).Str("node_id", existingID).Msg("failed to create version entry")
-				}
-				snapshotted = true
-			}
-			metBlob = existingNode.BlobID
-
-			sizeDelta = p.Size - existingNode.Size
-			existingNode.BlobID = p.BlobID
-			existingNode.BlobSize = p.Size
-			existingNode.Size = p.Size
-			existingNode.MTime = mtime
-			existingNode.ETag = calculateEtag(existingID, now)
-			existingNode.MimeType = p.MimeType
-			existingNode.Checksum = p.Checksum
-			existingNode.Processing = false
-
-			return d.store.PutNode(existingNode, nodeRev)
-		}); err != nil {
-			if err == ErrCASConflict {
-				return "", errors.New("kvfs: file overwrite failed after max CAS retries")
-			}
-			return "", err
-		}
-
-		// propagateTreeSize updates Size + MTime + ETag on the parent
-		// and every ancestor via propagateOneAncestor.
-		d.propagateTreeSize(ctx, p.SpaceID, p.ParentID, sizeDelta)
-		// Trim only after the new head is committed: a failed overwrite keeps every version.
-		if snapshotted {
-			d.trimVersions(ctx, p.SpaceID, existingID)
-		}
-		return existingID, nil
+		return d.overwriteFileNode(ctx, p, existingID, now, mtime)
 	}
 
 	// Create path: allocate the node first, then atomically add to parent's
 	// children map via the intent helper.
 	//
-	// PutNode is retried with a fresh UUID on CAS conflict — UUID collisions
+	// PutNode is retried with a fresh UUID on CAS conflict - UUID collisions
 	// are vanishingly rare in practice but the unit suite exercises this
 	// path via mock injection, so we defend it.
 	var nodeID string
@@ -423,7 +327,35 @@ func (d *kvfsDriver) commitFileNode(ctx context.Context, p commitFileParams) (st
 	}
 
 	if _, err := d.applyChildIntent(p.SpaceID, p.ParentID, map[string]string{p.Name: nodeID}, nil); err != nil {
-		d.store.DeleteNode(p.SpaceID, nodeID)
+		// The allocated node never joined the listing; remove it before deciding the outcome.
+		if delErr := d.store.DeleteNode(p.SpaceID, nodeID); delErr != nil {
+			d.log.Warn().Err(delErr).
+				Str("space_id", p.SpaceID).Str("node_id", nodeID).
+				Msg("commitFileNode: failed to delete the unlinked node; nothing collects it")
+		}
+		var exists errChildExists
+		if stderrors.As(err, &exists) {
+			// The probe's children map was stale: the name is already taken.
+			// Reroute once to the overwrite path so the incumbent's content is
+			// kept as a version; a further miss there fails loudly instead of
+			// bouncing back to create.
+			d.log.Info().
+				Str("space_id", p.SpaceID).Str("parent_id", p.ParentID).
+				Str("existing_id", exists.ExistingID).
+				Msg("commitFileNode: create collided with an existing child - rerouting to overwrite")
+			id, oerr := d.overwriteFileNode(ctx, p, exists.ExistingID, now, mtime)
+			if oerr != nil {
+				// The data handlers switch on the error's type, so the refusal travels bare
+				// (a wrapped one answers 500 instead of its class); the context goes to the log.
+				d.log.Warn().Err(oerr).
+					Str("space_id", p.SpaceID).Str("parent_id", p.ParentID).
+					Str("node_id", exists.ExistingID).Str("name", p.Name).
+					Str("reroute_reason", "create collided with an existing child").
+					Msg("commitFileNode: overwrite reroute after create collision failed")
+				return "", oerr
+			}
+			return id, nil
+		}
 		CASExhausted.WithLabelValues("upload").Inc()
 		return "", err
 	}
@@ -431,4 +363,110 @@ func (d *kvfsDriver) commitFileNode(ctx context.Context, p commitFileParams) (st
 	// propagateTreeSize covers the parent and all ancestors.
 	d.propagateTreeSize(ctx, p.SpaceID, p.ParentID, p.Size)
 	return nodeID, nil
+}
+
+// overwriteFileNode commits new content onto the existing node existingID:
+// the replaced head is kept as a version (RequireSnapshot refuses the commit
+// when that fails), the node is CAS-updated in place and the size delta
+// propagates to the ancestors. Reached from the children probe and from the
+// create path's collision reroute; it never falls back to the create path.
+func (d *kvfsDriver) overwriteFileNode(ctx context.Context, p commitFileParams, existingID string, now, mtime int64) (string, error) {
+	// Idempotency guard: when a prior FinishUpload committed but the
+	// HTTP response was lost (504), the client retries with a new
+	// session carrying the old If-Match etag. The node's etag moved
+	// forward so the precondition check would fail. Detect by content
+	// identity: same checksum + size means the desired state is
+	// already achieved. Return success without re-versioning or
+	// re-propagating tree size.
+	if p.IfMatchEtag != "" && p.Checksum != "" {
+		if node, _, err := d.store.GetNode(p.SpaceID, existingID); err == nil {
+			if !etagMatches(p.IfMatchEtag, node.ETag) &&
+				node.Checksum == p.Checksum &&
+				node.Size == p.Size {
+				IdempotentOverwriteDetected.Inc()
+				d.log.Info().
+					Str("node_id", existingID).
+					Str("checksum", p.Checksum).
+					Int64("size", p.Size).
+					Str("stale_etag", p.IfMatchEtag).
+					Str("current_etag", node.ETag).
+					Msg("kvfs: idempotent overwrite - content already matches")
+				return existingID, nil
+			}
+		}
+	}
+
+	// CAS-update the existing node; its children map is unchanged.
+	// An attempt keeps the head it meets as a version unless the previous attempt
+	// met the same content, so a CAS retry also keeps a racing writer's content.
+	metBlob := ""
+	snapshotted := false
+	var sizeDelta int64
+	if err := d.casRetryLoop("upload", func() error {
+		existingNode, nodeRev, err := d.store.GetNode(p.SpaceID, existingID)
+		if err != nil {
+			return err
+		}
+		if existingNode.Type != NodeTypeFile {
+			return errtypes.PreconditionFailed("kvfs: the upload target is a folder")
+		}
+
+		if p.IfMatchEtag != "" && !etagMatches(p.IfMatchEtag, existingNode.ETag) {
+			return errtypes.Aborted("if-match etag mismatch")
+		}
+		if err := checkLockID(p.LockID, existingNode); err != nil {
+			return err
+		}
+
+		if !d.opts.DisableVersioning && existingNode.BlobID != "" && existingNode.BlobID != metBlob {
+			version := &VersionEntry{
+				Key:      uuid.New().String(),
+				NodeID:   existingID,
+				SpaceID:  p.SpaceID,
+				BlobID:   existingNode.BlobID,
+				BlobSize: existingNode.BlobSize,
+				MTime:    existingNode.MTime,
+				ETag:     existingNode.ETag,
+				Size:     existingNode.Size,
+				Checksum: existingNode.Checksum,
+
+				// Taken after reading the head, so it sorts after the version the head's writer kept.
+				SnapshotTime: time.Now().UnixNano(),
+			}
+			if err := d.store.PutVersion(version); err != nil {
+				if p.RequireSnapshot {
+					return errors.Wrap(err, "kvfs: failed to keep the replaced content as a version")
+				}
+				d.log.Warn().Err(err).Str("node_id", existingID).Msg("failed to create version entry")
+			}
+			snapshotted = true
+		}
+		metBlob = existingNode.BlobID
+
+		sizeDelta = p.Size - existingNode.Size
+		existingNode.BlobID = p.BlobID
+		existingNode.BlobSize = p.Size
+		existingNode.Size = p.Size
+		existingNode.MTime = mtime
+		existingNode.ETag = calculateEtag(existingID, now)
+		existingNode.MimeType = p.MimeType
+		existingNode.Checksum = p.Checksum
+		existingNode.Processing = false
+
+		return d.store.PutNode(existingNode, nodeRev)
+	}); err != nil {
+		if err == ErrCASConflict {
+			return "", errors.New("kvfs: file overwrite failed after max CAS retries")
+		}
+		return "", err
+	}
+
+	// propagateTreeSize updates Size + MTime + ETag on the parent
+	// and every ancestor via propagateOneAncestor.
+	d.propagateTreeSize(ctx, p.SpaceID, p.ParentID, sizeDelta)
+	// Trim only after the new head is committed: a failed overwrite keeps every version.
+	if snapshotted {
+		d.trimVersions(ctx, p.SpaceID, existingID)
+	}
+	return existingID, nil
 }

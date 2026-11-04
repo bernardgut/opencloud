@@ -16,6 +16,8 @@
 package kvfs
 
 import (
+	"errors"
+	tusd "github.com/tus/tusd/v2/pkg/handler"
 	"testing"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
@@ -96,8 +98,16 @@ func TestIfMatch_QuotedOrBare(t *testing.T) {
 					t.Fatalf("If-Match %q: %v", c.ifMatch(etag), err)
 				}
 				if !c.ok {
-					if _, aborted := err.(errtypes.IsAborted); !aborted {
-						t.Fatalf("If-Match %q = %v, want Aborted", c.ifMatch(etag), err)
+					// The TUS path answers the refusal as tusd's 412; the others return it bare.
+					refused := false
+					if proto.name == "tus" {
+						var te tusd.Error
+						refused = errors.As(err, &te) && te.HTTPResponse.StatusCode == 412
+					} else {
+						_, refused = err.(errtypes.IsAborted)
+					}
+					if !refused {
+						t.Fatalf("If-Match %q = %v, want the If-Match refusal", c.ifMatch(etag), err)
 					}
 					if store.nodes["s1.f1"].ETag != etag {
 						t.Error("a refused upload changed the file")

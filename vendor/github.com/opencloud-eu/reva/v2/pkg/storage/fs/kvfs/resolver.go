@@ -28,7 +28,7 @@ import (
 
 // UserResolver answers, for a set of space-owner IDs, which ones are still
 // live users. It is the identity signal the GC needs to reap orphaned
-// personal spaces (owner no longer exists) — knowledge the storage layer
+// personal spaces (owner no longer exists) - knowledge the storage layer
 // does not otherwise hold.
 //
 // A nil resolver disables identity reaping entirely (the internal residue
@@ -38,7 +38,7 @@ import (
 // Safety contract: an owner whose liveness cannot be determined (transient
 // error, backend unreachable, ambiguous status) MUST be OMITTED from the
 // returned map. The GC treats "absent from the map" as "unknown" and never
-// reaps on unknown — a space is reaped only when its owner is *definitively*
+// reaps on unknown - a space is reaped only when its owner is *definitively*
 // reported as not-live. A non-nil error means the whole lookup failed (e.g.
 // the resolver could not authenticate) and the GC skips identity reaping for
 // the entire sweep. This is the in-process equivalent of the standalone
@@ -104,7 +104,7 @@ func (r *cs3UserResolver) ResolveLiveness(ctx context.Context, ownerIDs []string
 		}
 		res, err := gwc.GetUser(actx, &user.GetUserRequest{UserId: &user.UserId{OpaqueId: id}})
 		if err != nil {
-			// Transient RPC failure — leave absent (unknown, never reaped).
+			// Transient RPC failure - leave absent (unknown, never reaped).
 			continue
 		}
 		switch res.GetStatus().GetCode() {

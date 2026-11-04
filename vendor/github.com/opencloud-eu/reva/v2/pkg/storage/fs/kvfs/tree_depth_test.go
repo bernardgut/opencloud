@@ -100,7 +100,7 @@ func TestPurgeRecycleItem_DepthWithinLimit(t *testing.T) {
 }
 
 // One level past the bound must fail with a BadRequest and leave the item
-// intact (connected tree, still restorable) — never a panic, never a
+// intact (connected tree, still restorable) - never a panic, never a
 // half-orphaned subtree.
 func TestPurgeRecycleItem_DepthExceeded(t *testing.T) {
 	store := newMockMetadataStore()
@@ -202,7 +202,7 @@ func TestDeleteStorageSpace_DepthGuard(t *testing.T) {
 	}
 }
 
-// With no configured bound the package default (100) applies — proven at
+// With no configured bound the package default (100) applies - proven at
 // the exact boundary with a real 101-deep purge.
 func TestPurgeRecycleItem_DefaultDepthBoundary(t *testing.T) {
 	store := newMockMetadataStore()

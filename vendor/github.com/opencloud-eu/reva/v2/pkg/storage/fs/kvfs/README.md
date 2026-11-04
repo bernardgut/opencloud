@@ -1,9 +1,9 @@
-# KVFS — NATS JetStream KV + S3 storage driver for reva
+# KVFS - NATS JetStream KV + S3 storage driver for reva
 
 > **Status: alpha.** KVFS is under active development. The on-disk format,
 > driver options, metrics, and operational characteristics may still change.
 > Contributed in good faith under the Apache License 2.0 with **no
-> warranties or guarantees of fitness for any particular purpose** — see
+> warranties or guarantees of fitness for any particular purpose** - see
 > [`LICENSE`](../../../../../../../LICENSE).
 
 KVFS is a `storage.FS` implementation that stores **metadata in NATS JetStream KV
@@ -24,7 +24,7 @@ requirement). KVFS generalises that idea to all metadata.
 
 The driver was incubated against a multi-node Kubernetes deployment before
 being proposed upstream. Source contributed under the Apache License 2.0;
-copyright retained by Sekops Sàrl per the license terms — see per-file headers
+copyright retained by Sekops Sàrl per the license terms - see per-file headers
 for the full copyright notice.
 
 ## 1. Overview
@@ -74,16 +74,16 @@ Components:
 - **`kvfsDriver`** ([`kvfs.go`](kvfs.go), with one file per operation group:
   [`initiate.go`](initiate.go), [`commit.go`](commit.go), [`touch.go`](touch.go),
   [`upload.go`](upload.go), [`spaces.go`](spaces.go), [`move.go`](move.go),
-  [`revisions.go`](revisions.go), [`trash.go`](trash.go)) — implements every
+  [`revisions.go`](revisions.go), [`trash.go`](trash.go)) - implements every
   `storage.FS` method; orchestrates KV + S3.
-- **`KVStore`** ([`kvstore.go`](kvstore.go)) — typed wrapper around NATS KV
+- **`KVStore`** ([`kvstore.go`](kvstore.go)) - typed wrapper around NATS KV
   with msgpack codec, CAS, and generic list helpers.
-- **`BlobStore`** ([`blobstore.go`](blobstore.go)) — minio-go client; single
+- **`BlobStore`** ([`blobstore.go`](blobstore.go)) - minio-go client; single
   PUT/GET + S3 multipart upload primitives.
-- **`blobGC`** ([`gc.go`](gc.go)) — distributed garbage collector for orphaned
+- **`blobGC`** ([`gc.go`](gc.go)) - distributed garbage collector for orphaned
   blobs and expired upload sessions.
-- **Metrics** ([`metrics.go`](metrics.go)) — 12 Prometheus collectors.
-- **`Options`** ([`options.go`](options.go)) — config struct with `mapstructure`
+- **Metrics** ([`metrics.go`](metrics.go)) - 12 Prometheus collectors.
+- **`Options`** ([`options.go`](options.go)) - config struct with `mapstructure`
   bindings.
 
 ## 3. Data model
@@ -130,7 +130,7 @@ unreferenced.
   may not see it), and creates, uploads, moves and deletes refuse a referenced node in
   a trashed directory (NotFound).
 
-## 4. Operations — `storage.FS` mapping
+## 4. Operations - `storage.FS` mapping
 
 How each interface method translates to backend operations. "CAS-retried" means
 the operation runs in a loop of up to `MaxCASRetries` attempts (100 by default)
@@ -140,22 +140,22 @@ with full-jitter exponential backoff capped at 1 s; see [`cas.go`](cas.go).
 
 | Method | KV ops | S3 ops | Notes |
 |---|---|---|---|
-| `CreateDir` | CAS `nodes` create + CAS `children` of parent + tree-size propagation | — | MTime + ETag propagated to space root via `propagateTreeSize` |
-| `TouchFile` | CAS `nodes` create + CAS-checked `children` of parent | — | Creates an empty file that keeps the client's modification time; an existing node is `AlreadyExists` (callers then upload the empty content); `markprocessing` only flags an existing node |
-| `Move` | CAS update of (old parent `children`, new parent `children`, node `ParentID`) — 3-phase | — | The node keeps its MTime and ETag; the parents and their ancestors propagate; emits `ItemMoved`. A move onto the node's own name is a no-op |
-| `Delete` | Snapshot to `trash` + remove from parent `children` | — | Soft delete; a locked node needs its lock id; a directory stays in KV marked `Trashed`, and nothing below it can be created, uploaded, moved or deleted by id until restored (uploads already in flight still commit); emits `ItemTrashed`. Blob deletion deferred until `PurgeRecycleItem` |
-| `CreateReference` | — | — | **Not supported** — symlinks are out of scope |
-| `GetPathByID` | Walk `ParentID` via `nodes` reads | — | |
-| `GetMD` | `nodes` get | — | Permission-gated; a revision key `<nodeID>.REV.<key>` as opaque ID stats that version (Stat + ListFileVersions) |
-| `ListFolder` | `children` get + batched `nodes` get (`GetNodes`, 50-way concurrency) | — | Permission-filtered |
+| `CreateDir` | CAS `nodes` create + CAS `children` of parent + tree-size propagation | - | MTime + ETag propagated to space root via `propagateTreeSize` |
+| `TouchFile` | CAS `nodes` create + CAS-checked `children` of parent | - | Creates an empty file that keeps the client's modification time; an existing node is `AlreadyExists` (callers then upload the empty content); `markprocessing` only flags an existing node |
+| `Move` | CAS update of (old parent `children`, new parent `children`, node `ParentID`) - 3-phase | - | The node keeps its MTime and ETag; the parents and their ancestors propagate; emits `ItemMoved`. A move onto the node's own name is a no-op |
+| `Delete` | Snapshot to `trash` + remove from parent `children` | - | Soft delete; a locked node needs its lock id; a directory stays in KV marked `Trashed`, and nothing below it can be created, uploaded, moved or deleted by id until restored (uploads already in flight still commit); emits `ItemTrashed`. Blob deletion deferred until `PurgeRecycleItem` |
+| `CreateReference` | - | - | **Not supported** - symlinks are out of scope |
+| `GetPathByID` | Walk `ParentID` via `nodes` reads | - | |
+| `GetMD` | `nodes` get | - | Permission-gated; a revision key `<nodeID>.REV.<key>` as opaque ID stats that version (Stat + ListFileVersions) |
+| `ListFolder` | `children` get + batched `nodes` get (`GetNodes`, 50-way concurrency) | - | Permission-filtered |
 
 ### 4.2 Data plane
 
 | Method | KV ops | S3 ops | Notes |
 |---|---|---|---|
 | `Upload` (simple PUT) | `commitFileNode` CAS-retry | `PUT` (single object) | Streams body → S3 while computing SHA-1; the file keeps the client's modification time (`X-OC-Mtime`, TUS `mtime`); an overwrite checks the lock again with `X-Lock-Id` or the lock id from initiation; emits `FileUploaded` |
-| `InitiateUpload` (TUS) | `PutUpload` (new session) | — | Returns TUS session ID in storage map; sessions only after the permission check; a missing parent of a non-empty upload gets the simple protocol only, other errors are returned; a folder target is `PreconditionFailed`; an existing file's lock is checked (a locked file needs its lock id); an empty upload commits here and keeps the replaced content as a version or fails |
-| `WriteChunk` (TUS) | — | — | Appends to the upload cache (disk or NATS stream); the persisted session's offset reconciles from the cache; gauge `kvfs_upload_in_flight{protocol="tus"}` |
+| `InitiateUpload` (TUS) | `PutUpload` (new session) | - | Returns TUS session ID in storage map; sessions only after the permission check; a missing parent of a non-empty upload gets the simple protocol only, other errors are returned; a folder target is `PreconditionFailed`; an existing file's lock is checked (a locked file needs its lock id); an empty upload commits here and keeps the replaced content as a version or fails |
+| `WriteChunk` (TUS) | - | - | Appends to the upload cache (disk or NATS stream); the persisted session's offset reconciles from the cache; gauge `kvfs_upload_in_flight{protocol="tus"}` |
 | `FinishUpload` (TUS) | `commitNode` CAS-retry + `DeleteUpload` | one `PUT` via `blob.Upload` | Computes SHA-1 over the staged body; minio-go sends ≤16 MiB bodies (driver-buffered) in one PUT and larger ones multipart, buffering each part itself; an overwrite checks the lock with the lock id from initiation, and a refusal by the lock discards the session (423); emits `FileUploaded` |
 | `Terminate` (TUS) | `DeleteUpload` | `AbortMultipartUpload` (legacy sessions only) | Drops the staging cache |
 | `Download` | `nodes` get | `GET` (stream) | A revision key as opaque ID streams that version (ListFileVersions + InitiateFileDownload); empty content has no blob and reads as nothing |
@@ -164,30 +164,30 @@ with full-jitter exponential backoff capped at 1 s; see [`cas.go`](cas.go).
 
 | Method | KV ops | S3 ops | Notes |
 |---|---|---|---|
-| `CreateStorageSpace` | `PutSpace` + create root `NodeEntry` | — | Personal & project; root node ID == space ID |
-| `ListStorageSpaces` | `ListSpaces` (filtered scan) | — | Filters: owner, type, ID, `+grant:` membership |
-| `UpdateStorageSpace` | CAS `PutSpace` | — | Updates name, quota |
-| `DeleteStorageSpace` | Recursive `nodes` + `children` + `trash` + `versions` deletion | Cascading blob deletes | Hard delete |
-| `GetQuota` | Sum of root `NodeEntry.Size` (treesize) | — | Returns (total, used, remaining) |
-| `CreateHome` / `GetHome` | — | — | `CreateHome` is a no-op; `GetHome` returns `"/"` so the gateway resolves home via WebdavNamespace |
+| `CreateStorageSpace` | `PutSpace` + create root `NodeEntry` | - | Personal & project; root node ID == space ID |
+| `ListStorageSpaces` | `ListSpaces` (filtered scan) | - | Filters: owner, type, ID, `+grant:` membership |
+| `UpdateStorageSpace` | CAS `PutSpace` | - | Updates name, quota |
+| `DeleteStorageSpace` | Recursive `nodes` + `children` + `trash` + `versions` + `uploads` deletion | Cascading blob deletes, multipart aborts | Hard delete; every listing runs before the first delete, the root node is deleted last, the space entry after that (see section 7 on root-less entries) |
+| `GetQuota` | Sum of root `NodeEntry.Size` (treesize) | - | Returns (total, used, remaining) |
+| `CreateHome` / `GetHome` | - | - | `CreateHome` is a no-op; `GetHome` returns `"/"` so the gateway resolves home via WebdavNamespace |
 
 ### 4.4 Trash, versions, grants, locks, metadata
 
 | Method | KV ops | S3 ops | Notes |
 |---|---|---|---|
-| `ListRecycle` | `ListTrash(spaceID)` | — | |
-| `RestoreRecycleItem` | `PutNode` + CAS-checked parent `children` update + `DeleteTrash` | — | `restoreRef` supports move-on-restore; idempotent (`NotFound` on missing key); a file keeps its MTime and ETag, a directory its MTime with a fresh ETag; the restored item carries no lock; a name that maps to another node is `AlreadyExists` and the item stays in the trash |
+| `ListRecycle` | `ListTrash(spaceID)` | - | |
+| `RestoreRecycleItem` | `PutNode` + CAS-checked parent `children` update + `DeleteTrash` | - | `restoreRef` supports move-on-restore; idempotent (`NotFound` on missing key); a file keeps its MTime and ETag, a directory its MTime with a fresh ETag; the restored item carries no lock; a name that maps to another node is `AlreadyExists` and the item stays in the trash |
 | `PurgeRecycleItem` | `DeleteTrash` | `Delete` (blob) | Idempotent |
 | `EmptyRecycle` | Bulk `DeleteTrash` | Bulk `Delete` | |
-| `ListRevisions` | `ListVersions(spaceID, nodeID)` | — | Keys are revision keys (decomposedfs/posix format), so ocdav can address a version |
+| `ListRevisions` | `ListVersions(spaceID, nodeID)` | - | Keys are revision keys (decomposedfs/posix format), so ocdav can address a version |
 | `DownloadRevision` | `GetVersion` | `GET` | Accepts revision and bare keys; a revision key's node is authorized in the reference's space (as in decomposedfs), a bare key uses the reference's node |
-| `RestoreRevision` | `PutVersion` (current → new entry) + CAS `PutNode` + trim | — (blob re-pointed, not copied) | Restores the node the key names, as `DownloadRevision` resolves it; the restored entry stays listed; trimming runs after the head commit and never drops it |
-| `AddGrant` / `RemoveGrant` / `UpdateGrant` | CAS update of `NodeEntry.Grants` | — | Inline ACL; CAS-retried |
-| `DenyGrant` | — | — | **Not supported** |
-| `ListGrants` | `nodes` get | — | Populates `Opaque` with role metadata |
-| `GetLock` / `SetLock` / `RefreshLock` / `Unlock` | CAS update of `NodeEntry.Lock` | — | Inline lock with TTL; expired locks treated as absent; a live lock is also in resource infos (opaque `lock`, JSON) for WebDAV lock discovery, with its owner's identity provider and plain opaque entries (ocdav's `lockownername`, `locktime`, XML-escaped there because ocdav writes them into PROPFIND unescaped). As in decomposedfs: locking a locked node is `PreconditionFailed`; a refresh names the lock by `existingLockID` or its own id and replaces it as given; refresh and unlock need the holder (same app, and for a user's lock that user calling), except for shared locks |
-| `SetArbitraryMetadata` / `UnsetArbitraryMetadata` | CAS update of `NodeEntry.Metadata` | — | |
-| `AddLabel` / `RemoveLabel` (favorites) | CAS update of `NodeEntry.Favorites` | — | Only `"favorite"` label supported (parity with decomposedfs); other labels return `BadRequest` |
+| `RestoreRevision` | `PutVersion` (current → new entry) + CAS `PutNode` + trim | - (blob re-pointed, not copied) | Restores the node the key names, as `DownloadRevision` resolves it; the restored entry stays listed; trimming runs after the head commit and never drops it |
+| `AddGrant` / `RemoveGrant` / `UpdateGrant` | CAS update of `NodeEntry.Grants` | - | Inline ACL; CAS-retried |
+| `DenyGrant` | - | - | **Not supported** |
+| `ListGrants` | `nodes` get | - | Populates `Opaque` with role metadata |
+| `GetLock` / `SetLock` / `RefreshLock` / `Unlock` | CAS update of `NodeEntry.Lock` | - | Inline lock with TTL; expired locks treated as absent; a live lock is also in resource infos (opaque `lock`, JSON) for WebDAV lock discovery, with its owner's identity provider and plain opaque entries (ocdav's `lockownername`, `locktime`, XML-escaped there because ocdav writes them into PROPFIND unescaped). As in decomposedfs: locking a locked node is `PreconditionFailed`; a refresh names the lock by `existingLockID` or its own id and replaces it as given; refresh and unlock need the holder (same app, and for a user's lock that user calling), except for shared locks |
+| `SetArbitraryMetadata` / `UnsetArbitraryMetadata` | CAS update of `NodeEntry.Metadata` | - | |
+| `AddLabel` / `RemoveLabel` (favorites) | CAS update of `NodeEntry.Favorites` | - | Only `"favorite"` label supported (parity with decomposedfs); other labels return `BadRequest` |
 
 ## 5. Concurrency model
 
@@ -205,7 +205,7 @@ revision numbers. There are no cross-key transactions.
   This handles the common "two creates race" case without escalating an error.
 - **Tree-size propagation** (`propagateTreeSize`) walks ancestors and updates
   `Size`. If an ancestor CAS fails after retries, the failure is recorded on
-  the `kvfs_tree_size_drift_total` counter and propagation stops — the node
+  the `kvfs_tree_size_drift_total` counter and propagation stops - the node
   itself is correct, only the ancestor sums may be slightly stale.
 
 There are no global transactions, so a process crash mid-mutation can leave
@@ -246,7 +246,7 @@ InitiateUpload  ──▶  PutUpload (new UploadSession in `uploads` bucket)
 
 WriteChunk(n)   ──▶  upload cache append (disk file or NATS object stream)
 
-FinishUpload   ──▶  blob.Upload (ONE S3 PUT ≤16 MiB, multipart above —
+FinishUpload   ──▶  blob.Upload (ONE S3 PUT ≤16 MiB, multipart above -
                ──▶  commitFileNode (same path as simple)      minio-go buffers each part)
                ──▶  DeleteUpload (session)
 
@@ -260,41 +260,102 @@ Implements `tusd.Core`, `tusd.Terminater`, and `tusd.LengthDeferrer`. The
 
 ## 7. Garbage collection
 
-The `blobGC` loop runs on `Options.GCInterval` (default 24 h). Each sweep:
+The `blobGC` loop runs on `Options.GCInterval` (default 24 h). A storage
+service builds the driver twice in one process, for the gRPC storage provider
+and for the HTTP data provider; the service configs (`DataProviderDrivers`,
+storage-system's data provider map, the `uploads` CLI) pass `gc_enabled` and
+`gc_run_on_start` as false to the data provider instance, so one loop runs per
+service and pod. Version trimming happens on the data provider's uploads and
+relies on that twin's loop to reclaim the trimmed blobs. Each sweep:
 
 1. **Acquire the sweep lease** `gc-sweep` in the `locks` bucket (holder =
-   hostname, 90 s TTL renewed every 30 s; a lost lease fences the sweep). Skip
-   the run if another holder has it.
-2. **Per-space reference set**: union of `BlobID`s referenced by `nodes`,
-   `versions`, `uploads`, and `trash` (`buildSpaceReferenceSet`), built from
-   sequential `nodes`, `versions` and `trash` listings plus the upload
-   sessions read at sweep start.
-3. **List S3 blobs under the space prefix**. For each blob:
-   - If referenced → keep.
-   - If unreferenced **and** older than `Options.GCMinAge` (default 24 h) →
-     delete (or log under `GCDryRun`). The age guard prevents deletion of
-     blobs uploaded between the metadata snapshot and the S3 list. Age is the
-     blob's upload time, so a blob a trim left unreferenced goes at the first
-     sweep after it is older than `GCMinAge`.
-4. **Reconcile children and trash** (`reconcileChildren`, `reconcileTrash`):
-   crash residue repair. Listings only nominate candidates; every removal is
-   confirmed at the stream leader (node existence and parent for children
-   entries; liveness, reachability and a `GCMinAge` age guard for trash
-   entries), so a create, move, delete or restore racing the sweep is read as
-   replica lag, never as residue.
-5. **Residue sweep** (`reconcileResidue`): spaces absent from the space
-   listing are ghost candidates; each is confirmed absent at the leader and
-   skipped while any of its KV entries is younger than the cutoff (space
+   hostname plus a per-instance uuid prefix, so co-located instances never
+   share a holder; 90 s TTL renewed every 30 s; a lost lease fences the
+   sweep; `withSweepLease`). A lease another holder has is retried every
+   `initialSweepRetryInterval` within `initialSweepRetryBudget`
+   (`runSweepWithRetry`, start and interval ticks alike) before the sweep
+   defers to the next tick.
+2. **Read the upload sessions once** (`ListAllUploadEntries`), then **list
+   spaces** and run **identity-orphan reaping** (dead-owner personal spaces;
+   project spaces are only surfaced).
+3. **Residue sweep** (`reconcileResidue`): spaces absent from the re-listed
+   space listing are ghost candidates; each is confirmed absent at the leader
+   and skipped while any of its KV entries is younger than the cutoff (space
    creation writes the space entry last), then its KV keys, staged upload
    bodies and S3 prefix are reaped.
+4. **Per space, the gated blob verdict** (`sweepSpaceBlobs`):
+   - capture the space's reference-subset leader sequences (`SpaceRefSeqs`:
+     nodes, versions, trash);
+   - build the reference set - union of `BlobID`s referenced by `nodes`,
+     `versions`, `trash` listings plus the sweep-start upload sessions
+     (`buildSpaceReferenceSet`);
+   - list S3 blobs under the space prefix; a blob unreferenced **and** older
+     than `Options.GCMinAge` (default 24 h) is a delete candidate. The age
+     guard covers every reference written after the capture: fresh blobs are
+     young, and a session created after the sweep-start read stages a young
+     blob.
+   - re-read the sequences. Unchanged → delete the candidates (or log under
+     `GCDryRun`). Changed → rebuild once (candidates found live are
+     `rebuild-caught`); changed again → defer the space's deletes to the next
+     sweep (`write-conflict-deferred`). Any cross-bucket reference move
+     (restore, delete-to-trash, version restore) writes into a gated subset,
+     so a straddled listing cannot produce an executed delete on its own (the
+     revision-restore window is guarded separately).
+5. **Reconcile children and trash** per space (`reconcileChildren`,
+   `reconcileTrash`): crash residue repair. Listings only nominate
+   candidates; every removal is confirmed at the stream leader (node
+   existence and parent for children entries; liveness, reachability and a
+   `GCMinAge` age guard for trash entries).
 6. **Clean expired upload sessions**: `cleanExpiredUploads` aborts the S3
-   multipart and deletes the `uploads` entry for any session past its expiry
-   (staged bodies expire with the stream's MaxAge, which equals the session
-   TTL).
+   multipart and deletes the `uploads` entry for any session past its expiry;
+   a failed delete counts as an error and keeps the session for the next
+   reap. A failed abort counts an error and
+   `kvfs_multipart_abort_failures_total{site="expired-reaper"}` and keeps the
+   session while it has been expired for at most `uploadAbortGiveUp` (24 h);
+   past that bound the session is dropped anyway, counted in
+   `kvfs_gc_upload_sessions_abandoned_total`, and one error line names the
+   session, space, blob and multipart ids whose parts must be aborted by hand
+   (deployment runbook, "Abandoned multipart parts"). An abort answered with
+   `NoSuchUpload` is the aborted state and converges. The expiry of a session
+   without an `Expires` stamp is its revision's `Created` plus the session TTL;
+   a corrupt entry carries no multipart id and never reaches an abort. The
+   ghost reap drops a session over a failed abort (its space is gone) and
+   counts `site="ghost-reap"`. Then compact upload tombstones
+   (`PurgeDeletedUploads`).
 7. **Release lock**.
+
+**Root-less space entries.** `DeleteStorageSpace` lists trash, versions and
+uploads before its first delete, deletes the root node last and the space
+entry after that, so a listing failure leaves the space whole for a retry. A
+crash or a failed entry delete between the two final steps still leaves an
+entry without a root: hidden from space listings (so the provider answers
+NotFound) while the owner's next `CreateHome` answers AlreadyExists. Step 4
+therefore begins with `checkSpaceRoot`: a `GetNode` of the root (leader
+confirmed on a miss, so a lagging replica never reports a live space); a
+miss is counted (`kvfs_gc_rootless_spaces_total`, one warning with id, type,
+owner and age) and, once the entry's `MTime` is older than `GCMinAge`, the
+teardown is completed through the same `reapSpace` path as identity reaping
+(`kvfs_gc_rootless_spaces_repaired_total`; `GCDryRun` reports a would-delete
+instead). The per-space upload listing behind both paths skips entries it
+cannot decode (`kvfs_kv_uploads_undecodable_skipped_total`) instead of
+failing, so one corrupt session cannot block every teardown; the corrupt
+reaper in step 6 removes such entries after the session TTL.
 
 `GCRunOnStart` triggers an immediate sweep at process boot. All counters
 (`kvfs_gc_blobs_*_total`, `kvfs_gc_run_duration_seconds`) are exported.
+
+Between sweeps the **upload reap ticker** (`uploadReapLoop`, every
+`Options.GCUploadReapInterval`, default 1 h, `0` disables) runs
+`reapUploadsTick` under the same lease: compact the upload tombstones first,
+then list the bucket and run step 6's reaper on the listing. The tick is not
+a sweep: it observes neither `kvfs_gc_run_duration_seconds` nor the blob
+counters, and it reports each run in
+`kvfs_gc_upload_reap_runs_total{prefix,outcome}` (`ok`, `lock_held` when the
+lease is held elsewhere, `error` when the tick could not take or keep the
+lease or list the bucket) and the log line `gc: upload reap tick completed`.
+A tick that finds the lease held waits for the next tick rather than
+retrying; with it, an expired session or a failing abort surfaces within the
+hour instead of the sweep interval.
 
 ## 8. Configuration
 
@@ -306,14 +367,14 @@ All fields are loadable from a `map[string]interface{}` via `mapstructure`
 | Field | mapstructure key | Default | Purpose |
 |---|---|---|---|
 | `NATSNodes` | `nats_nodes` | `[nats:4222]` | NATS endpoints |
-| `NATSUsername` / `NATSPassword` | `nats_username` / `nats_password` | — | NATS auth |
+| `NATSUsername` / `NATSPassword` | `nats_username` / `nats_password` | - | NATS auth |
 | `NATSReplicas` | `nats_replicas` | `1` | KV stream replication factor (use `3` for HA) |
-| `S3Endpoint` | `s3.endpoint` | — | S3 endpoint URL |
-| `S3Region` | `s3.region` | — | S3 region |
-| `S3Bucket` | `s3.bucket` | — | Bucket for blobs |
-| `S3AccessKey` / `S3SecretKey` | `s3.access_key` / `s3.secret_key` | — | S3 credentials |
+| `S3Endpoint` | `s3.endpoint` | - | S3 endpoint URL |
+| `S3Region` | `s3.region` | - | S3 region |
+| `S3Bucket` | `s3.bucket` | - | Bucket for blobs |
+| `S3AccessKey` / `S3SecretKey` | `s3.access_key` / `s3.secret_key` | - | S3 credentials |
 | `BucketPrefix` | `bucket_prefix` | `oc` | KV bucket name prefix |
-| `MountID` | `mount_id` | — | Storage provider mount id (set by the provider); prefixes the simple-upload reply id |
+| `MountID` | `mount_id` | - | Storage provider mount id (set by the provider); prefixes the simple-upload reply id |
 | `DisableVersioning` | `disable_versioning` | `false` | Skip version creation on overwrite |
 | `MaxVersions` | `max_versions` | `0` (unlimited) | Per-file cap on version entries |
 | `GCEnabled` | `gc_enabled` | `false` | Run the GC loop |
@@ -321,6 +382,9 @@ All fields are loadable from a `map[string]interface{}` via `mapstructure`
 | `GCMinAge` | `gc_min_age` | `24h` | Minimum blob age before deletion |
 | `GCDryRun` | `gc_dry_run` | `false` | Log-only mode |
 | `GCRunOnStart` | `gc_run_on_start` | `false` | Immediate sweep at boot |
+| `GCUploadReapInterval` | `gc_upload_reap_interval` | `1h` | Upload reap tick between sweeps (compaction, then the reap); `0` disables |
+| `AuthoritativeReadTimeout` | `authoritative_read_timeout` | `5s` | Bound on one authoritative leader read |
+| `ListingTimeout` | `listing_timeout` | `60s` | Bound on one KV listing proving completeness |
 
 Trimming removes version entries only and relies on `gc_enabled` to reclaim
 their blobs. Entries are ordered by when they were taken, not by their content
@@ -333,22 +397,56 @@ the oldest other one; at `max_versions = 1` the replaced content is not kept.
 
 | Metric | Type | Labels | Purpose |
 |---|---|---|---|
-| `kvfs_cas_retries_total` | counter | `operation` | CAS retry attempts |
-| `kvfs_cas_exhausted_total` | counter | `operation` | CAS loops that gave up |
-| `kvfs_cas_conflicts_total` | counter | `bucket` | Raw conflict count |
-| `kvfs_kv_operation_duration_seconds` | histogram | `bucket`, `op` | NATS KV op latency |
-| `kvfs_blob_operation_duration_seconds` | histogram | `op` | S3 op latency |
-| `kvfs_upload_in_flight` | gauge | `protocol` | Active uploads (`simple` / `tus`) |
-| `kvfs_tree_size_drift_total` | counter | — | Ancestor CAS failures |
-| `kvfs_kv_authoritative_reads_total` | counter | `bucket`, `outcome` | Leader reads confirming a direct-read miss: `lag_caught` / `confirmed_absent` / `error` |
-| `kvfs_kv_authoritative_read_duration_seconds` | histogram | `bucket` | Leader-read latency (buckets to 15 s) |
-| `kvfs_authoritative_read_timeout_seconds` | gauge | `prefix` | Effective leader-read bound (dead-config seam) |
-| `kvfs_max_cas_retries` / `kvfs_max_delete_depth` | gauge | `prefix` | Effective config bounds (dead-config seams) |
-| `kvfs_gc_blobs_scanned_total` | counter | — | Blobs scanned by GC |
-| `kvfs_gc_blobs_deleted_total` | counter | — | Orphans deleted |
-| `kvfs_gc_would_delete_total` | counter | — | Dry-run would-delete count |
-| `kvfs_gc_errors_total` | counter | — | GC errors |
-| `kvfs_gc_run_duration_seconds` | histogram | — | Sweep duration |
+| `kvfs_cas_retries_total` | counter | `operation` | Total number of CAS retry attempts in the kvfs driver |
+| `kvfs_cas_exhausted_total` | counter | `operation` | Total number of CAS retry loops that exhausted all attempts |
+| `kvfs_cas_conflicts_total` | counter | `bucket` | Total number of CAS conflict errors detected |
+| `kvfs_max_cas_retries` | gauge | `prefix` | Effective MaxCASRetries bound per kvfs instance (labeled by bucket prefix) |
+| `kvfs_max_delete_depth` | gauge | `prefix` | Effective MaxDeleteDepth bound per kvfs instance (labeled by bucket prefix) |
+| `kvfs_kv_authoritative_reads_total` | counter | `bucket`, `outcome` | Authoritative leader reads confirming a direct-read miss, by bucket and outcome (lag_caught, confirmed_absent, error) |
+| `kvfs_kv_authoritative_read_duration_seconds` | histogram | `bucket` | Duration of authoritative leader reads in seconds, by bucket |
+| `kvfs_kv_authoritative_read_bytes_total` | counter | `bucket` | Value bytes fetched by authoritative leader reads, by bucket |
+| `kvfs_authoritative_read_timeout_seconds` | gauge | `prefix` | Effective authoritative leader-read timeout per kvfs instance (labeled by bucket prefix) |
+| `kvfs_kv_listing_entries_after_marker_total` | counter | `bucket` | Entries consumed after the count-based end marker, by bucket |
+| `kvfs_kv_listing_follower_behind_total` | counter | `bucket` | Listings whose consumer reported nothing pending below the leader's last subset sequence, by bucket |
+| `kvfs_listing_timeout_seconds` | gauge | `prefix` | Effective KV listing drain timeout per kvfs instance (labeled by bucket prefix) |
+| `kvfs_kv_operation_duration_seconds` | histogram | `bucket`, `op` | Duration of NATS KV operations in seconds |
+| `kvfs_blob_operation_duration_seconds` | histogram | `op` | Duration of S3 blob operations in seconds |
+| `kvfs_upload_in_flight` | gauge | `protocol` | Number of uploads currently in progress (per-pod lifetime counter; may drift - see kvfs_oldest_upload_age_seconds) |
+| `kvfs_oldest_upload_age_seconds` | gauge | `prefix` | Age of the oldest in-flight TUS upload session in seconds (0 if none), per bucket prefix |
+| `kvfs_upload_sessions_total` | gauge | `prefix` | Total number of TUS upload sessions in the uploads bucket, per bucket prefix |
+| `kvfs_children_value_bytes` | histogram | - | Serialised size of a parent's children map in bytes (per PutChildren) |
+| `kvfs_upload_aborted_on_cancel_total` | counter | - | TUS uploads terminated because the request context was cancelled |
+| `kvfs_idempotent_overwrite_detected_total` | counter | - | Uploads detected as idempotent replays (504 retry recovery) |
+| `kvfs_event_queue_dropped_total` | counter | - | Events dropped because the async publish queue was full |
+| `kvfs_event_queue_depth` | gauge | - | Current depth of the async event publish queue |
+| `kvfs_tus_phase_duration_seconds` | histogram | `phase` | TUS upload phase duration in seconds |
+| `kvfs_upload_cache_publish_duration_seconds` | histogram | - | Latency of each NATS JetStream PublishMsg in the upload cache |
+| `kvfs_temp_file_bytes_in_flight` | gauge | - | Total bytes currently held in the upload cache (per-pod) |
+| `kvfs_tree_size_drift_total` | counter | - | Total number of ancestor CAS failures during tree-size propagation |
+| `kvfs_gc_blobs_scanned_total` | counter | - | Total number of S3 blobs scanned by garbage collection |
+| `kvfs_gc_blobs_deleted_total` | counter | - | Total number of orphaned S3 blobs deleted by garbage collection |
+| `kvfs_gc_would_delete_total` | counter | - | Total number of orphaned S3 blobs that would be deleted (dry-run mode) |
+| `kvfs_gc_delete_candidates_kept_total` | counter | `prefix`, `reason` | GC delete candidates kept by the write-stability gate, by bucket prefix and reason (rebuild-caught, write-conflict-deferred) |
+| `kvfs_gc_errors_total` | counter | - | Total number of errors during garbage collection runs |
+| `kvfs_gc_run_duration_seconds` | histogram | - | Duration of garbage collection runs in seconds |
+| `kvfs_gc_orphan_personal_spaces_deleted_total` | counter | - | Total number of orphaned personal spaces (dead owner) reaped by GC |
+| `kvfs_gc_orphan_project_spaces` | gauge | - | Orphaned project/virtual spaces (dead owner) needing manual review (last sweep) |
+| `kvfs_gc_identity_reaping_skipped_total` | counter | - | Total number of GC sweeps that skipped identity reaping (resolver error/empty) |
+| `kvfs_gc_identity_unknown_owners` | gauge | - | Distinct space owners whose liveness could not be determined on the last sweep (>0 => degraded identity backend, reaping suppressed) |
+| `kvfs_gc_residue_keys_deleted_total` | counter | - | Total number of KV entries of deleted spaces reaped by the GC residue sweep |
+| `kvfs_gc_residue_blobs_deleted_total` | counter | - | Total number of S3 blobs of deleted spaces reaped by the GC residue sweep |
+| `kvfs_gc_children_reconciled_total` | counter | - | Total number of stale oc-children entries removed by the GC reconciler |
+| `kvfs_gc_trash_reconciled_total` | counter | - | Total number of stale oc-trash entries removed by the GC consistency sweep |
+| `kvfs_gc_expired_uploads_cleaned_total` | counter | - | Total upload sessions reaped by GC (expired, or no expiry and older than the session TTL) |
+| `kvfs_gc_corrupt_uploads_reaped_total` | counter | - | Total unparseable upload entries reaped by GC after exceeding the session TTL |
+| `kvfs_kv_uploads_undecodable_skipped_total` | counter | `bucket` | Undecodable upload entries skipped by per-space upload listings, by bucket |
+| `kvfs_multipart_abort_failures_total` | counter | `site` | S3 multipart abort failures at sites that continue without the abort, by site |
+| `kvfs_gc_rootless_spaces_total` | counter | - | Space entries found without a root node by the GC sweep |
+| `kvfs_gc_rootless_spaces_repaired_total` | counter | - | Root-less space entries whose teardown the GC sweep completed |
+| `kvfs_gc_upload_sessions_abandoned_total` | counter | - | Expired upload sessions dropped after their multipart abort kept failing past the give-up bound; their S3 parts remain for manual cleanup |
+| `kvfs_gc_upload_reap_runs_total` | counter | `prefix`, `outcome` | Upload reap ticks per kvfs instance, by bucket prefix and outcome (ok, lock_held, error) |
+| `kvfs_kv_ensure_replicas_failures_total` | counter | `bucket` | KV bucket replica upgrades that failed at driver start, by bucket |
+| `kvfs_gc_run_blobs_scanned_total` | counter | - | S3 blobs scanned by garbage collection, added per completed run |
 
 #### Authoritative leader reads
 
@@ -359,7 +457,7 @@ name-miss therefore confirm every miss with ONE `$JS.API.STREAM.MSG.GET`
 `authoritative_read_timeout` (default 5 s; deployments size it past the
 server's randomized 4-9 s raft election window). Outcomes are semantic:
 `lag_caught` means the leader had what the replica's view (or a stale
-children map) missed; `confirmed_absent` is a true miss — every create
+children map) missed; `confirmed_absent` is a true miss - every create
 resolves at least one, so absent is the common outcome; `error` surfaces
 leader/decode failures (the operation fails loudly, never a silent
 not-found). The children confirm scans the map value with a streaming
@@ -378,30 +476,41 @@ pre-Stats add one each); payload size per read is the directory's
 #### No destructive verdict from a listing alone
 
 KV listings are watcher streams a replica may serve stale or cut short, so a
-listing only nominates candidates. Every destructive write re-checks its
-premise at the stream leader (node existence and parent for children entries;
-space existence for the residue reap; liveness plus reachability and an age
-guard for trash entries), and a listing that cannot prove completeness fails
-(`listAll`/`listByPrefix`: watcher error, missing end marker, or corrupt
-entry) instead of returning a prefix. The staged-body Reader follows the same
-rule: it reads to the size the leader reported, never to a replica's pending
-count.
+listing must PROVE completeness before any caller takes a verdict from it. It
+ends only when delivery covers a leader read of the subset's last sequence
+taken after the last delivery: the leader is read at the count marker, at a
+zero-pending delivery while no target is known, whenever delivery reaches a
+target read earlier (re-read until a fresh read is covered), and after one
+second without a delivery. The consumer's own pending count never ends a
+listing on its own: an R1 ordered consumer may sit on a lagging follower, and
+a zero reported below the leader's sequence is counted in
+`kvfs_kv_listing_follower_behind_total`. nats.go's count-based end marker
+alone never ends a listing either - an in-place rewrite during the drain
+satisfies the count while the rewritten key is still undelivered. Everything
+else - watcher error (including nats.go's stall timeout), a closed channel, a
+corrupt entry, the drain deadline (`listing_timeout`) - fails loudly instead
+of returning a prefix. Verdicts stay guarded above that: the per-space blob
+delete additionally requires write-quiet reference subsets across its whole
+window (the `sweepSpaceBlobs` gate), every reconciler removal is confirmed at
+the stream leader, and purge paths claim the trash entry by revision before
+destroying content. The staged-body Reader follows the same rule: it reads to
+the size the leader reported, never to a replica's pending count.
 
 ### 9.2 Events
 
 The driver publishes ONLY the events reva's gRPC eventsmiddleware cannot see,
 via `publishEvent`:
 
-- `FileUploaded` — simple PUT, empty-file commit, TUS FinishUpload (there is
+- `FileUploaded` - simple PUT, empty-file commit, TUS FinishUpload (there is
   no `InitiateFileUpload` case in the middleware, and the datatx `uff`
   callback path does not apply to this driver). A TUS upload the client
   finishes with its own continuation PATCH arrives on the unprotected data
   path with no user in the request context: the event then falls back to the
   identity stored in the UploadSession at initiate (opaque id, idp, type,
   initiator id). `SpaceOwner`, `Owner` and `Executant` all carry the
-  uploading user — a deviation from upstream datatx, which uses the space
+  uploading user - a deviation from upstream datatx, which uses the space
   owner-or-manager; changing it is a semantics decision.
-- `ItemMoved` — the middleware has no Move case; decomposedfs also
+- `ItemMoved` - the middleware has no Move case; decomposedfs also
   self-publishes it
 
 Every operation the middleware observes on its gRPC response keeps a single
@@ -415,7 +524,7 @@ notifications, audit, and search services.
 Recorded gap (do not fix casually): middleware-published events carry a nil
 `SpaceOwner` because kvfs never calls `storagespace.ContextSendSpaceOwnerID`
 (decomposedfs does, ~10 call sites). Any future fix must call it EXACTLY once
-per request — the helper sends on an unbuffered channel from a goroutine and
+per request - the helper sends on an unbuffered channel from a goroutine and
 closes it, so a second call can panic and a missed non-blocking read leaks
 the goroutine. No consumer reads the field today.
 
@@ -433,7 +542,7 @@ the driver in both implementations).
 
 | Method | Decomp | KVFS | Comments |
 |---|:---:|:---:|---|
-| `Shutdown` | ✅ | ✅ | KVFS stops GC loop + closes NATS conn |
+| `Shutdown` | ✅ | ✅ | KVFS stops the GC loops (sweep and upload reap) and closes the NATS connection; the dataprovider instance runs no loops |
 | `ListStorageSpaces` | ✅ | ✅ | Personal + project; share spaces via `sharesstorageprovider` |
 | `GetQuota` | ✅ | ✅ | Tree-size derived |
 | `GetMD` | ✅ | ✅ | Permission-gated; revision keys address versions |

@@ -115,7 +115,7 @@ func (d *kvfsDriver) InitiateUpload(ctx context.Context, ref *provider.Reference
 
 	// The caller picks ONE of the offered protocols, but the TUS session
 	// above is already persisted. Thread its ID through the simple ID so
-	// a simple-PUT commit can reap its never-used sibling — otherwise
+	// a simple-PUT commit can reap its never-used sibling - otherwise
 	// every simple upload strands one session until the TTL reaper runs.
 	params.TUSSibling = tusID
 	result["simple"] = encodeSimpleUploadID(formattedRef, relPath, params)

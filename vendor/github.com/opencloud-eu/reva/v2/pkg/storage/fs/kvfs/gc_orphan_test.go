@@ -191,13 +191,13 @@ func TestGCReconcileResidue_ReapsGhostSpaceKeepsLive(t *testing.T) {
 	blob := newMockBlobStore()
 	gc := testGC(store, blob, false)
 
-	// Ghost space "ghost" — its oc-spaces entry is gone, but a node + blob remain.
+	// Ghost space "ghost" - its oc-spaces entry is gone, but a node + blob remain.
 	store.nodes["ghost.n1"] = &NodeEntry{ID: "n1", SpaceID: "ghost", BlobID: "b1", Type: NodeTypeFile}
 	store.nodeRevs["ghost.n1"] = 1
 	blob.blobs[BlobKey("ghost", "b1")] = []byte("residue")
 	blob.blobs[BlobKey("ghost", "orphan-blob")] = []byte("blob-only residue")
 
-	// Live space "live" — must be untouched.
+	// Live space "live" - must be untouched.
 	store.nodes["live.n2"] = &NodeEntry{ID: "n2", SpaceID: "live", BlobID: "b2", Type: NodeTypeFile}
 	store.nodeRevs["live.n2"] = 1
 	blob.blobs[BlobKey("live", "b2")] = []byte("keep")
@@ -295,14 +295,18 @@ func TestGCRun_IdentityReapingEndToEnd(t *testing.T) {
 	store.nodes["live.lf"].Owner = "alice"
 	blob.blobs[BlobKey("live", "old-blob")] = []byte("alice data")
 
-	// Dead-owner personal space (ghost) with a file + blob — should be fully reaped.
+	// Dead-owner personal space (ghost) with a file + blob - should be fully reaped.
 	setupSpaceWithFile(store, "dead", "root-d", "df", "dead.txt")
 	store.spaces["dead"].Owner = "ghost"
 	blob.blobs[BlobKey("dead", "old-blob")] = []byte("ghost data")
 
-	// Dead-owner project space — should be SURFACED, not deleted.
+	// Dead-owner project space: surfaced, not deleted. It has a root node
+	// like every real space; an entry without one is a failed teardown the
+	// sweep completes.
 	store.spaces["proj"] = &SpaceEntry{ID: "proj", Type: "project", Owner: "gp", RootID: "root-p", Name: "Shared"}
 	store.spaceRevs["proj"] = 1
+	store.nodes["proj.root-p"] = &NodeEntry{ID: "root-p", SpaceID: "proj", Name: "Shared", Type: NodeTypeDir, Owner: "gp"}
+	store.nodeRevs["proj.root-p"] = 1
 
 	result := d.gc.Run(context.Background())
 
@@ -335,7 +339,7 @@ func TestGCRun_IdentityReapingEndToEnd(t *testing.T) {
 }
 
 // countSpaceKeys returns the number of KV entries + S3 blobs still associated
-// with a space — used to assert zero residue after a delete/reap.
+// with a space - used to assert zero residue after a delete/reap.
 func countSpaceKeys(store *mockMetadataStore, blob *mockBlobStore, spaceID string) int {
 	store.mu.Lock()
 	n := 0
@@ -386,7 +390,7 @@ func TestDeleteStorageSpace_LeavesNoResidue(t *testing.T) {
 	setupSpaceWithFile(store, "s1", "root", "f1", "file.txt")
 	blob.blobs[BlobKey("s1", "old-blob")] = []byte("file data")
 
-	// A version, a trash entry, and an upload — every layer deleteSpaceContents must reap.
+	// A version, a trash entry, and an upload - every layer deleteSpaceContents must reap.
 	store.versions = append(store.versions, &VersionEntry{Key: "v1", NodeID: "f1", SpaceID: "s1", BlobID: "ver-blob"})
 	blob.blobs[BlobKey("s1", "ver-blob")] = []byte("old version")
 	store.trash["s1.t1"] = &TrashEntry{Key: "t1", SpaceID: "s1", Node: NodeEntry{BlobID: "trash-blob", SpaceID: "s1"}}
@@ -472,7 +476,7 @@ func TestGCReapIdentityOrphans_ServiceAccountSpaceNeverReaped(t *testing.T) {
 
 // --- identity-reaping visibility ---
 
-// TestGCIdentityUnknownOwnersGauge — per-owner "unknown" answers (owners absent
+// TestGCIdentityUnknownOwnersGauge - per-owner "unknown" answers (owners absent
 // from the resolver map) are counted on kvfs_gc_identity_unknown_owners so a
 // resolver-degraded sweep is distinguishable from a clean one.
 func TestGCIdentityUnknownOwnersGauge(t *testing.T) {
@@ -501,7 +505,7 @@ func TestGCIdentityUnknownOwnersGauge(t *testing.T) {
 	}
 }
 
-// TestGCIdentityUnknownOwnersGauge_ZeroWhenClean — a sweep that classifies every
+// TestGCIdentityUnknownOwnersGauge_ZeroWhenClean - a sweep that classifies every
 // owner resets the gauge to 0 (correct healthy value; the >0 alert reads it right).
 func TestGCIdentityUnknownOwnersGauge_ZeroWhenClean(t *testing.T) {
 	store := newMockMetadataStore()
@@ -523,7 +527,7 @@ func TestGCIdentityUnknownOwnersGauge_ZeroWhenClean(t *testing.T) {
 	}
 }
 
-// TestGCIdentityUnknownOwnersGauge_AllOnWholeError — a whole-lookup failure
+// TestGCIdentityUnknownOwnersGauge_AllOnWholeError - a whole-lookup failure
 // leaves every distinct owner unknown; the gauge reflects that AND the existing
 // skip counter still fires (the two signals coexist).
 func TestGCIdentityUnknownOwnersGauge_AllOnWholeError(t *testing.T) {
@@ -550,7 +554,7 @@ func TestGCIdentityUnknownOwnersGauge_AllOnWholeError(t *testing.T) {
 	}
 }
 
-// TestGCIdentityWarmupRetrySucceeds — the FIRST sweep retries a not-ready
+// TestGCIdentityWarmupRetrySucceeds - the FIRST sweep retries a not-ready
 // gateway (whole-lookup errors) up to the bound, then reaps once it answers.
 // This is a RESOLVER-RPC retry, not a KV retry. Bite check: with a single
 // attempt (no warm-up) the first error would skip reaping.
@@ -579,7 +583,7 @@ func TestGCIdentityWarmupRetrySucceeds(t *testing.T) {
 	}
 }
 
-// TestGCIdentityWarmupRetriesUnknowns — warm-up also drains transient per-owner
+// TestGCIdentityWarmupRetriesUnknowns - warm-up also drains transient per-owner
 // unknowns (empty map), reaching a clean classification within the bound.
 func TestGCIdentityWarmupRetriesUnknowns(t *testing.T) {
 	store := newMockMetadataStore()
@@ -603,7 +607,7 @@ func TestGCIdentityWarmupRetriesUnknowns(t *testing.T) {
 	}
 }
 
-// TestGCIdentityWarmupBounded — warm-up gives up after the bound on a
+// TestGCIdentityWarmupBounded - warm-up gives up after the bound on a
 // persistently-unready gateway (no hang), skipping reaping as before.
 func TestGCIdentityWarmupBounded(t *testing.T) {
 	store := newMockMetadataStore()
@@ -632,7 +636,7 @@ func TestGCIdentityWarmupBounded(t *testing.T) {
 	}
 }
 
-// TestGCIdentityWarmupFirstSweepOnly — warm-up applies only to the first sweep;
+// TestGCIdentityWarmupFirstSweepOnly - warm-up applies only to the first sweep;
 // a subsequent sweep makes a single resolver attempt.
 func TestGCIdentityWarmupFirstSweepOnly(t *testing.T) {
 	store := newMockMetadataStore()
@@ -655,5 +659,111 @@ func TestGCIdentityWarmupFirstSweepOnly(t *testing.T) {
 
 	if second.calls != 1 {
 		t.Errorf("second sweep resolver calls = %d, want 1 (no warm-up after the first sweep)", second.calls)
+	}
+}
+
+// leaderSpaceErrStore fails every authoritative space read: the ghost
+// verdict cannot be confirmed at the leader.
+type leaderSpaceErrStore struct {
+	*mockMetadataStore
+	err error
+}
+
+func (s *leaderSpaceErrStore) GetSpaceAuthoritative(spaceID string) (*SpaceEntry, bool, error) {
+	return nil, false, s.err
+}
+
+// Ghost residue younger than the cutoff defers the whole reap, whatever KV
+// kind carries the fresh write - a space mid-creation writes oc-spaces last
+// .
+func TestReapGhostSpace_SkipsYoungResidueKinds(t *testing.T) {
+	cases := []struct {
+		name string
+		seed func(*testing.T, *mockMetadataStore)
+		kept func(*mockMetadataStore) bool
+	}{
+		{
+			name: "version",
+			seed: func(t *testing.T, m *mockMetadataStore) {
+				if err := m.PutVersion(&VersionEntry{SpaceID: "gs", NodeID: "n-v", Key: "v1", SnapshotTime: time.Now().UnixNano()}); err != nil {
+					t.Fatalf("PutVersion: %v", err)
+				}
+			},
+			kept: func(m *mockMetadataStore) bool {
+				_, err := m.GetVersion("gs", "n-v", "v1")
+				return err == nil
+			},
+		},
+		{
+			name: "trash",
+			seed: func(t *testing.T, m *mockMetadataStore) {
+				if err := m.PutTrash(&TrashEntry{SpaceID: "gs", Key: "tk", NodeID: "n-t", DeletionTime: time.Now().Unix()}); err != nil {
+					t.Fatalf("PutTrash: %v", err)
+				}
+			},
+			kept: func(m *mockMetadataStore) bool {
+				_, _, err := m.GetTrash("gs", "tk")
+				return err == nil
+			},
+		},
+		{
+			name: "upload",
+			seed: func(t *testing.T, m *mockMetadataStore) {
+				if err := m.PutUpload(&UploadSession{ID: "up-1", SpaceID: "gs", Expires: time.Now().Add(uploadSessionTTL).Unix()}); err != nil {
+					t.Fatalf("PutUpload: %v", err)
+				}
+			},
+			kept: func(m *mockMetadataStore) bool {
+				_, err := m.GetUpload("up-1")
+				return err == nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMockMetadataStore()
+			tc.seed(t, store) // the ghost space holds ONLY this young entry
+			log := zerolog.Nop()
+			gc := newBlobGC(store, newMockBlobStore(), gcOpts(false), &log)
+
+			res := &GCResult{}
+			gc.reapGhostSpace(context.Background(), "gs", time.Now().Add(-time.Hour), res)
+
+			if !tc.kept(store) {
+				t.Fatal("young ghost residue was reaped before the cutoff")
+			}
+			if res.ResidueKeysDeleted != 0 {
+				t.Fatalf("ResidueKeysDeleted = %d, want 0 for young residue", res.ResidueKeysDeleted)
+			}
+		})
+	}
+}
+
+// A failed ghost leader confirm proves nothing: the space must be skipped
+// with the error counted, never reaped.
+func TestReapGhostSpace_AbortsOnLeaderConfirmError(t *testing.T) {
+	store := newMockMetadataStore()
+	if err := store.PutNode(&NodeEntry{ID: "n-g", SpaceID: "gs-err", ParentID: "root", Name: "g", Type: NodeTypeFile, MTime: time.Now().Add(-48 * time.Hour).UnixNano()}, 0); err != nil {
+		t.Fatalf("PutNode: %v", err)
+	}
+	wrapped := &leaderSpaceErrStore{mockMetadataStore: store, err: errors.New("no stream leader")}
+	log := zerolog.Nop()
+	gc := newBlobGC(wrapped, newMockBlobStore(), gcOpts(false), &log)
+
+	errsBefore := getCounterValue(t, "kvfs_gc_errors_total", nil)
+	res := &GCResult{}
+	gc.reapGhostSpace(context.Background(), "gs-err", time.Now().Add(-time.Hour), res)
+
+	if _, _, err := store.GetNode("gs-err", "n-g"); err != nil {
+		t.Fatalf("residue was reaped on a failed leader confirm: %v", err)
+	}
+	if res.ResidueKeysDeleted != 0 {
+		t.Fatalf("ResidueKeysDeleted = %d, want 0", res.ResidueKeysDeleted)
+	}
+	if res.Errors != 1 {
+		t.Fatalf("result.Errors = %d, want 1", res.Errors)
+	}
+	if d := getCounterValue(t, "kvfs_gc_errors_total", nil) - errsBefore; d != 1 {
+		t.Fatalf("gc_errors delta = %v, want 1", d)
 	}
 }

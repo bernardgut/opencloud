@@ -36,7 +36,7 @@ func TestCreateDir_CASRetry_Succeeds(t *testing.T) {
 
 	setupSpaceEmpty(store, "space-1", "root-1")
 
-	// Inject 2 CAS failures on PutChildren — less than max 10 retries
+	// Inject 2 CAS failures on PutChildren - less than max 10 retries
 	store.injectChildCASFailures(2)
 
 	ctx := testContext()
@@ -142,7 +142,7 @@ func TestCreateDir_CleansUpOnCASFailure(t *testing.T) {
 
 	d.CreateDir(ctx, ref)
 
-	// Verify no orphan nodes remain — each failed attempt should have
+	// Verify no orphan nodes remain - each failed attempt should have
 	// cleaned up its PutNode before retrying
 	allNodes, _ := store.ListAllNodes()
 	for _, n := range allNodes {
@@ -176,7 +176,7 @@ func TestUpload_CASBackoff_StillSucceeds(t *testing.T) {
 
 	setupSpaceEmpty(store, "space-1", "root-1")
 
-	// Inject PutNode CAS failures — should retry with backoff and succeed
+	// Inject PutNode CAS failures - should retry with backoff and succeed
 	store.injectCASFailures(3)
 
 	ctx := testContext()
@@ -210,7 +210,7 @@ func TestTreeSize_CASBackoff_StillPropagates(t *testing.T) {
 	store.nodes["s1.child"] = &NodeEntry{ID: "child", SpaceID: "s1", ParentID: "root", Size: 100}
 	store.nodeRevs["s1.child"] = 1
 
-	// Inject 1 CAS failure — should retry with backoff and succeed
+	// Inject 1 CAS failure - should retry with backoff and succeed
 	store.injectCASFailures(1)
 
 	d.propagateTreeSize(testContext(), "s1", "child", 50)

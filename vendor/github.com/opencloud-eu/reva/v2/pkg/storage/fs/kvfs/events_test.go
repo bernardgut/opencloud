@@ -172,7 +172,7 @@ func TestCreateDir_NoEventWithoutStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateDir failed: %v", err)
 	}
-	// No panic, no event — just works
+	// No panic, no event - just works
 }
 
 // --- Upload (simple) events ---
@@ -577,7 +577,7 @@ func TestPublishEvent_StreamError_LogsButDoesNotFail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateDir should succeed even when stream fails: %v", err)
 	}
-	// The event was attempted but errored — operation still succeeded
+	// The event was attempted but errored - operation still succeeded
 }
 
 var errMockStreamFailure = errorString("mock stream failure")
@@ -911,7 +911,7 @@ func TestFinishUpload_ClientContinuationWithoutUser_PublishesStoredOwner(t *test
 	}
 
 	// Request 2: the client's own continuation PATCH rides the unprotected
-	// data path — no user in ctx — and finishes the upload.
+	// data path - no user in ctx - and finishes the upload.
 	noUser := context.Background()
 	u2, err := d.GetUpload(noUser, "sess-cc-1")
 	if err != nil {
@@ -1116,7 +1116,7 @@ func testDriverWithAsyncStream(t testing.TB, store *mockMetadataStore, blob *moc
 }
 
 // waitForEvents polls until the mock stream has recorded at least want events
-// or the deadline elapses — the deterministic way to assert on async delivery.
+// or the deadline elapses - the deterministic way to assert on async delivery.
 func waitForEvents(t *testing.T, stream *mockStream, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -1167,7 +1167,7 @@ func TestPublishEventAsync_PreservesInitiator(t *testing.T) {
 // one must be dropped without ever blocking the caller. Reaching the assertions
 // proves enqueue is non-blocking; the buffer length proves exactly one was kept
 // and the rest dropped. (EventQueueDropped's wiring is covered live by
-// tests/integration/test_event_queue_metric.py — asserting the global counter
+// tests/integration/test_event_queue_metric.py - asserting the global counter
 // here would need prometheus/testutil, which isn't vendored.)
 func TestPublishEventAsync_QueueFull_Drops(t *testing.T) {
 	stream := newMockStream()

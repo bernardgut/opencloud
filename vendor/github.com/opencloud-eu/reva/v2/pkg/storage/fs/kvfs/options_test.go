@@ -17,6 +17,7 @@ package kvfs
 
 import (
 	"testing"
+	"time"
 )
 
 // minimalConfig returns the smallest config map that parseConfig accepts.
@@ -178,5 +179,52 @@ func TestDriverMaxCASRetriesHelper(t *testing.T) {
 				t.Errorf("maxCASRetries() = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// The upload reap interval parses like the sibling GC durations; "0"
+// disables the ticker.
+func TestOptionsParseGCUploadReapInterval(t *testing.T) {
+	m := minimalConfig()
+	m["gc_upload_reap_interval"] = "15m"
+	opts, err := parseConfig(m)
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if got := opts.GCUploadReapIntervalDuration(); got != 15*time.Minute {
+		t.Errorf("GCUploadReapIntervalDuration() = %v, want 15m", got)
+	}
+
+	m["gc_upload_reap_interval"] = "0"
+	opts, err = parseConfig(m)
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if got := opts.GCUploadReapIntervalDuration(); got != 0 {
+		t.Errorf("GCUploadReapIntervalDuration() = %v for \"0\", want 0 (ticker disabled)", got)
+	}
+}
+
+// Unset defaults to 1h; an unparsable value falls back to 1h like the siblings.
+func TestOptionsDefaultGCUploadReapInterval(t *testing.T) {
+	opts, err := parseConfig(minimalConfig())
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if opts.GCUploadReapInterval != "1h" {
+		t.Errorf("GCUploadReapInterval = %q, want \"1h\"", opts.GCUploadReapInterval)
+	}
+	if got := opts.GCUploadReapIntervalDuration(); got != time.Hour {
+		t.Errorf("GCUploadReapIntervalDuration() = %v, want 1h", got)
+	}
+
+	m := minimalConfig()
+	m["gc_upload_reap_interval"] = "soon"
+	opts, err = parseConfig(m)
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if got := opts.GCUploadReapIntervalDuration(); got != time.Hour {
+		t.Errorf("GCUploadReapIntervalDuration() = %v for an unparsable value, want the 1h fallback", got)
 	}
 }

@@ -28,7 +28,6 @@ import (
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v2/pkg/events"
 	"github.com/opencloud-eu/reva/v2/pkg/mime"
 )
@@ -37,7 +36,7 @@ import (
 //
 // WriteChunk appends body bytes to a local-disk staging cache (no remote
 // I/O per chunk, matching decomposedfs / posix / cephfs / ocis). S3 sees
-// the body once, in FinishUpload, via a single blob.Upload — minio-go
+// the body once, in FinishUpload, via a single blob.Upload - minio-go
 // picks single-PUT vs multipart internally based on size.
 type kvfsUpload struct {
 	session *UploadSession
@@ -49,7 +48,7 @@ type kvfsUpload struct {
 // stalls waiting for remote I/O.
 //
 // The session's Offset is updated in memory but NOT persisted to NATS
-// per-chunk — the persisted UploadSession is allowed to be slightly
+// per-chunk - the persisted UploadSession is allowed to be slightly
 // stale because GetUpload reconciles the offset from the cache's
 // authoritative size; FinishUpload only deletes the session. This is the
 // same checkpointing model decomposedfs uses
@@ -64,7 +63,7 @@ func (u *kvfsUpload) WriteChunk(ctx context.Context, offset int64, src io.Reader
 	// in FinishUpload, in-band with the S3 upload of the finalized staged body.
 	n, err := u.driver.uploadCache.Append(u.session.ID, offset, src)
 	if err != nil {
-		// Context cancellation isn't a hard error here — partial chunks
+		// Context cancellation isn't a hard error here - partial chunks
 		// stay on disk. The client retries (TUS resume) and finds the
 		// authoritative offset via Size() at GetUpload time.
 		if ctxErr := ctx.Err(); ctxErr == context.Canceled || ctxErr == context.DeadlineExceeded {
@@ -72,7 +71,7 @@ func (u *kvfsUpload) WriteChunk(ctx context.Context, offset int64, src io.Reader
 			u.driver.log.Info().
 				Str("session_id", u.session.ID).
 				Int64("partial_bytes", n).
-				Msg("kvfs: WriteChunk context cancelled — partial chunk retained on disk for resume")
+				Msg("kvfs: WriteChunk context cancelled - partial chunk retained on disk for resume")
 			// Return the bytes we did write so tusd records the offset correctly.
 			u.session.Offset += n
 			return n, nil
@@ -115,16 +114,17 @@ func (u *kvfsUpload) GetReader(ctx context.Context) (io.ReadCloser, error) {
 	if rc, err := u.driver.uploadCache.Reader(u.session.ID); err == nil {
 		return rc, nil
 	}
-	// Cache already dropped (FinishUpload ran) — fall back to S3.
+	// Cache already dropped (FinishUpload ran) - fall back to S3.
 	blobKey := BlobKey(u.session.SpaceID, u.session.BlobID)
 	return u.driver.blob.Download(ctx, blobKey)
 }
 
 // FinishUpload streams the staged body to S3, commits the file node, and
 // cleans up the session entry + staging cache. Cleanup only runs when the
-// whole commit succeeded; on any failure the session and staged bytes
-// stay put so a subsequent attempt (client resume or TTL reaper) can
-// retry. The commit is idempotent: S3 PUT on the same blob key overwrites
+// whole commit succeeded; on a failure the session and staged bytes stay
+// put so a subsequent attempt (client resume or TTL reaper) can retry,
+// except for a terminal refusal (see refusalEndsSession), which discards
+// them. The commit is idempotent: S3 PUT on the same blob key overwrites
 // and commitFileNode handles the "node already exists" path as an update
 // via the existing CAS loop.
 func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
@@ -149,19 +149,19 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 		AnErr("req_ctx_err", reqCtxErr).
 		Msg("kvfs: FinishUpload entry")
 
-	// Conditional cleanup defer — the load-bearing fix for the orphaned-
+	// Conditional cleanup defer - the load-bearing fix for the orphaned-
 	// blob class of bug. The session row and staged bytes are wiped ONLY
-	// when the full commit succeeded. On any failure (including ctx
-	// timeout in the commit phase, S3 errors, commitNode CAS exhaustion)
+	// when the full commit succeeded. On a retryable failure (ctx timeout
+	// in the commit phase, S3 errors, commitNode CAS exhaustion, quota)
 	// the session lives until either the next retry commits it or the
-	// uploadSessionTTL reaper clears it.
+	// uploadSessionTTL reaper clears it; a terminal refusal discards it.
 	var commitSucceeded, discarded bool
 	defer func() {
 		if !commitSucceeded {
 			if !discarded {
 				u.driver.log.Warn().
 					Str("session_id", u.session.ID).
-					Msg("kvfs: FinishUpload did not commit — session + cache preserved for retry")
+					Msg("kvfs: FinishUpload did not commit - session + cache preserved for retry")
 			}
 			return
 		}
@@ -175,7 +175,7 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 	blobKey := BlobKey(u.session.SpaceID, u.session.BlobID)
 
 	// checksum is computed in-band with the modern blob upload below, over the
-	// finalized staged body — so it always reflects the complete object that
+	// finalized staged body - so it always reflects the complete object that
 	// lands in S3, regardless of how many PATCH requests (or cross-pod resumes)
 	// produced it. The legacy multipart branch (dead for new sessions) leaves
 	// it empty, matching the parseChecksum("") -> nil contract.
@@ -234,21 +234,18 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 	commitDur := time.Since(commitStart)
 	TUSPhaseDuration.WithLabelValues("commit_node").Observe(commitDur.Seconds())
 	if err != nil {
-		u.driver.log.Error().Err(err).Str("session_id", u.session.ID).Dur("dur", commitDur).Msg("kvfs: commitNode failed — rolling back blob")
+		u.driver.log.Error().Err(err).Str("session_id", u.session.ID).Dur("dur", commitDur).Msg("kvfs: commitNode failed - rolling back blob")
 		if delErr := u.driver.blob.Delete(commitCtx, blobKey); delErr != nil {
-			u.driver.log.Warn().Err(delErr).Str("blob_key", blobKey).Msg("kvfs: rollback blob delete failed — leaving for GC")
+			u.driver.log.Warn().Err(delErr).Str("blob_key", blobKey).Msg("kvfs: rollback blob delete failed - leaving for GC")
 		}
-		// Quota exhaustion must surface as HTTP 507 (not 500). The tusd
-		// handler only maps its own Error type to HTTP status codes; a
-		// raw errtypes.InsufficientStorage falls through to 500.
-		if _, ok := err.(errtypes.InsufficientStorage); ok {
-			return tusd.NewError("ERR_QUOTA_EXCEEDED", err.Error(), 507)
-		}
-		// A kept session holds all its bytes, so the client's HEAD would take the save as done.
-		if _, ok := err.(errtypes.IsLocked); ok {
-			_ = u.Terminate(commitCtx)
-			discarded = true
-			return tusd.NewError("ERR_LOCKED", "resource is locked", 423)
+		// tusd answers 500 for any error but its own type. A terminal refusal also ends the
+		// session: it holds all its bytes, so the client's HEAD would take the save as done.
+		if te, ok := tusErrorFor(err); ok {
+			if refusalEndsSession(te) {
+				_ = u.Terminate(commitCtx)
+				discarded = true
+			}
+			return te
 		}
 		return err
 	}
@@ -322,7 +319,7 @@ func (u *kvfsUpload) DeclareLength(ctx context.Context, length int64) error {
 }
 
 // commitNode creates or updates the file node in the KV store after the
-// blob upload is complete. Unchanged from the previous design — the
+// blob upload is complete. Unchanged from the previous design - the
 // metadata-commit phase is orthogonal to the body-staging refactor.
 func (u *kvfsUpload) commitNode(ctx context.Context, checksum, lockID string) error {
 	spaceID := u.session.SpaceID
@@ -385,7 +382,7 @@ func (d *kvfsDriver) NewUpload(ctx context.Context, info tusd.FileInfo) (tusd.Up
 
 // GetUpload retrieves an existing TUS upload session by ID, reconciling
 // the offset from the staging cache's authoritative size in case the
-// persisted offset is stale (we don't checkpoint per chunk — see
+// persisted offset is stale (we don't checkpoint per chunk - see
 // WriteChunk).
 //
 // Replicated KV reads can lag a just-ack'd PutUpload by a short
@@ -400,9 +397,16 @@ func (d *kvfsDriver) GetUpload(ctx context.Context, id string) (tusd.Upload, err
 		}
 		return nil, err
 	}
-	// Authoritative offset = bytes staged on disk. The persisted Offset
-	// may be stale; the cache is always live (until FinishUpload drops it).
-	if size, err := d.uploadCache.Size(id); err == nil && size > session.Offset {
+	// Authoritative offset = staged bytes. The persisted Offset may be stale;
+	// the cache is always live (until FinishUpload drops it). A probe ERROR
+	// must surface: resuming from the stale persisted offset would re-append
+	// already-staged bytes. A clean zero is the empty-staging answer and
+	// keeps the persisted offset.
+	size, err := d.uploadCache.Size(id)
+	if err != nil {
+		return nil, errors.Wrapf(err, "kvfs: GetUpload %s: staged-size probe failed", id)
+	}
+	if size > session.Offset {
 		session.Offset = size
 	}
 	return &kvfsUpload{session: session, driver: d}, nil
@@ -429,7 +433,7 @@ type tusSessionParams struct {
 }
 
 // createTUSSession allocates a new TUS upload session. No S3 multipart
-// state is created up front — the body is staged in the upload cache by
+// state is created up front - the body is staged in the upload cache by
 // WriteChunk and pushed to S3 once at FinishUpload.
 func (d *kvfsDriver) createTUSSession(ctx context.Context, p tusSessionParams) (string, error) {
 	start := time.Now()

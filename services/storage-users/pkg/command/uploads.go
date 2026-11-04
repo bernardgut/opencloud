@@ -70,6 +70,8 @@ func ListUploadSessions(cfg *config.Config) *cobra.Command {
 				os.Exit(1)
 			}
 			drivers := revaconfig.StorageProviderDrivers(cfg)
+			// A one-shot command never sweeps; the service's instance does.
+			drivers["kvfs"] = revaconfig.WithoutGC(drivers["kvfs"].(map[string]any))
 			var fsStream events.Stream
 			if cfg.Driver == "posix" {
 				// We need to init the posix driver with 'scanfs' disabled

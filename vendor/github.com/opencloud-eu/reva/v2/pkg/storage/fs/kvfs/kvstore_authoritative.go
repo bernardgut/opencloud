@@ -37,11 +37,11 @@ const (
 )
 
 // getLastAuthoritative confirms a direct-read miss with ONE deterministic read
-// answered by the stream leader ($JS.API.STREAM.MSG.GET — never DIRECT.GET,
+// answered by the stream leader ($JS.API.STREAM.MSG.GET - never DIRECT.GET,
 // which any replica may answer from a view that trails a just-acknowledged
 // write). Found -> (value, revision, true, nil); tombstone or no message ->
 // ok=false; transport and leader-election failures surface as errors, never as
-// a silent not-found. No retries, no sleeps — consistency handling beyond this
+// a silent not-found. No retries, no sleeps - consistency handling beyond this
 // single authoritative read stays with the caller.
 func (s *KVStore) getLastAuthoritative(kv nats.KeyValue, key string) ([]byte, uint64, bool, error) {
 	bucket := kv.Bucket()
@@ -57,6 +57,7 @@ func (s *KVStore) getLastAuthoritative(kv nats.KeyValue, key string) ([]byte, ui
 		KVAuthoritativeReads.WithLabelValues(bucket, "error").Inc()
 		return nil, 0, false, errors.Wrapf(err, "kvfs: authoritative read of %s/%s failed", bucket, key)
 	}
+	KVAuthoritativeReadBytes.WithLabelValues(bucket).Add(float64(len(msg.Data)))
 	if op := msg.Header.Get(kvOperationHeader); op == kvOperationDelete || op == kvOperationPurge {
 		return nil, 0, false, nil
 	}
@@ -141,7 +142,7 @@ func (s *KVStore) GetSpaceAuthoritative(spaceID string) (*SpaceEntry, bool, erro
 }
 
 // scanChildMap finds one name in a msgpack-encoded ChildMap with a streaming
-// decoder — the map is never materialized, so a leader confirm on a large
+// decoder - the map is never materialized, so a leader confirm on a large
 // directory costs one allocation-light scan instead of a full unmarshal.
 func scanChildMap(data []byte, name string) (string, bool, error) {
 	dec := msgpack.NewDecoder(bytes.NewReader(data))

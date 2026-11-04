@@ -54,6 +54,10 @@ type GCResult struct {
 	Errors                int
 	Duration              time.Duration
 
+	// Expired sessions dropped with their multipart abort still failing past
+	// the give-up bound; their S3 parts remain.
+	UploadSessionsAbandoned int
+
 	// Identity-orphan reaping (owner no longer a live user).
 	OrphanPersonalSpacesDeleted int // dead-owner personal spaces reaped
 	OrphanProjectSpaces         int // dead-owner project/virtual spaces SURFACED (not deleted)
@@ -61,6 +65,14 @@ type GCResult struct {
 	// Internal residue sweep (data whose space no longer exists in oc-spaces).
 	ResidueKeysDeleted  int // KV entries of deleted spaces removed
 	ResidueBlobsDeleted int // S3 blobs of deleted spaces removed
+
+	// Write-stability gate on the per-space blob-delete verdict.
+	CandidatesRescued  int // delete candidates found live by the one rebuild
+	CandidatesDeferred int // delete candidates deferred to the next sweep under concurrent writes
+
+	// Root-less spaces (entry present, root node gone: a teardown that failed after the root delete).
+	RootlessSpaces         int // listed spaces whose root node is gone
+	RootlessSpacesRepaired int // root-less spaces whose teardown the sweep completed
 }
 
 // blobGC runs periodic garbage collection that reconciles a 1:1:1
@@ -68,7 +80,7 @@ type GCResult struct {
 // Beyond reaping unreferenced blobs within live spaces, it also (a) reaps
 // orphaned personal spaces whose owner is no longer a live user (via the
 // injected resolver, reusing the standard DeleteStorageSpace path), and
-// (b) sweeps residue — KV entries and S3 blobs whose owning space no longer
+// (b) sweeps residue - KV entries and S3 blobs whose owning space no longer
 // exists in oc-spaces (crash-mid-delete / best-effort delete failures).
 type blobGC struct {
 	store    MetadataStore
@@ -115,51 +127,68 @@ type blobGC struct {
 func newBlobGC(store MetadataStore, blob BlobStore, opts *Options, log *zerolog.Logger) *blobGC {
 	host, _ := os.Hostname()
 	if host == "" {
-		host = uuid.New().String()
+		host = "kvfs"
 	}
+	// Every abort call site reports a zero series from the start, so a rate()
+	// over a site that never failed reads 0 instead of absent.
+	for _, site := range []string{"expired-reaper", "ghost-reap", "space-teardown"} {
+		MultipartAbortFailures.WithLabelValues(site)
+	}
+	for _, outcome := range []string{"ok", "lock_held", "error"} {
+		GCUploadReapRuns.WithLabelValues(opts.BucketPrefix, outcome)
+	}
+
+	// The gate's kept series exist at zero from the first scrape, so a
+	// dashboard distinguishes "never intervened" from "not exported".
+	GCCandidatesKept.WithLabelValues(opts.BucketPrefix, "rebuild-caught")
+	GCCandidatesKept.WithLabelValues(opts.BucketPrefix, "write-conflict-deferred")
 	return &blobGC{
-		store:    store,
-		blob:     blob,
-		opts:     opts,
-		log:      log,
-		stopCh:   make(chan struct{}),
-		holderID: host,
+		store:  store,
+		blob:   blob,
+		opts:   opts,
+		log:    log,
+		stopCh: make(chan struct{}),
+		// The uuid suffix keeps co-located instances (the storage and data
+		// provider twins of one process) distinct holders: a renew or
+		// release by one never acts on the other's lease.
+		holderID: host + "-" + uuid.New().String()[:8],
 		baseCtx:  context.Background(),
 	}
 }
 
-// Start begins the GC background loop. It returns immediately.
+// Start begins the GC background loops. It returns immediately.
 func (gc *blobGC) Start() {
 	if gc.opts.GCRunOnStart {
 		go gc.runInitialSweepWithRetry()
 	}
 
 	go gc.loop()
+
+	if interval := gc.opts.GCUploadReapIntervalDuration(); interval > 0 {
+		go gc.uploadReapLoop(interval)
+	}
 }
 
-// initialSweepRetryInterval is how long the initial sweep waits between
-// attempts when the gc-sweep lock is held by another (possibly recently-
-// killed) pod. Decoupled from gcLeaseTTL and kept below it, so once a killed
-// holder's short lease lapses the successor reclaims it on the next retry —
-// worst case ~gcLeaseTTL + this interval (well within the ≤5-min
-// acceptance). Exposed as a variable so unit tests can override.
+// initialSweepRetryInterval is how long a sweep waits between attempts when
+// the gc-sweep lock is held by another (possibly recently killed) pod.
+// Decoupled from gcLeaseTTL and kept below it, so once a killed holder's
+// short lease lapses the successor reclaims it on the next retry: worst case
+// about gcLeaseTTL plus this interval. Exposed as a variable so unit tests
+// can override.
 var initialSweepRetryInterval = 60 * time.Second
 
-// initialSweepRetryBudget caps how long runInitialSweepWithRetry keeps trying
-// before deferring to the interval ticker, so the goroutine cannot leak on a
-// genuinely contested lock. Independent of the (now short) lease TTL; long
-// enough that two pods repeatedly contending still both get a fair shot.
+// initialSweepRetryBudget caps how long runSweepWithRetry keeps trying before
+// deferring to the next tick, so the goroutine cannot leak on a genuinely
+// contested lock. Independent of the short lease TTL; long enough that two
+// pods repeatedly contending still both get a fair shot.
 var initialSweepRetryBudget = 30 * time.Minute
 
-// runInitialSweepWithRetry executes the initial GC sweep, retrying with
-// a bounded backoff if another pod currently holds the sweep lock. Without
-// the retry, a stale lock left behind by a recently-killed pod would block
-// the initial sweep, and the next attempt would not happen until
-// GCIntervalDuration() (typically 24 h) later. Retries are capped at
-// initialSweepRetryBudget so this goroutine cannot leak indefinitely on a
-// genuinely contested lock.
-func (gc *blobGC) runInitialSweepWithRetry() {
-	gc.log.Info().Msg("gc: running initial sweep on start")
+// runSweepWithRetry runs one sweep for the named trigger, retrying every
+// initialSweepRetryInterval while another holder has the lease, for at most
+// initialSweepRetryBudget. Without the retry a tick that finds the lease
+// held (a killed pod's lapsing lease, a sibling's upload reap tick) would
+// not try again until GCIntervalDuration() (typically 24 h) later.
+func (gc *blobGC) runSweepWithRetry(trigger string) {
 	deadline := time.Now().Add(initialSweepRetryBudget)
 	for {
 		result := gc.Run(gc.baseCtx)
@@ -168,8 +197,9 @@ func (gc *blobGC) runInitialSweepWithRetry() {
 		}
 		if time.Now().After(deadline) {
 			gc.log.Warn().
+				Str("trigger", trigger).
 				Dur("waited", initialSweepRetryBudget).
-				Msg("gc: initial sweep retry deadline exceeded; deferring to the interval ticker")
+				Msg("gc: sweep retry deadline exceeded; deferring to the next tick")
 			return
 		}
 		select {
@@ -178,6 +208,12 @@ func (gc *blobGC) runInitialSweepWithRetry() {
 		case <-time.After(initialSweepRetryInterval):
 		}
 	}
+}
+
+// runInitialSweepWithRetry executes the start sweep with the lease retry.
+func (gc *blobGC) runInitialSweepWithRetry() {
+	gc.log.Info().Msg("gc: running initial sweep on start")
+	gc.runSweepWithRetry("start")
 }
 
 // Stop signals the GC loop to exit.
@@ -202,35 +238,48 @@ func (gc *blobGC) loop() {
 			gc.log.Info().Msg("gc: background loop stopped")
 			return
 		case <-ticker.C:
-			gc.Run(gc.baseCtx)
+			gc.runSweepWithRetry("interval")
 		}
 	}
 }
 
 // Run executes a single GC sweep. Safe to call from tests directly.
 func (gc *blobGC) Run(ctx context.Context) GCResult {
+	var result GCResult
+	gc.withSweepLease(ctx, func(ctx context.Context) {
+		result = gc.sweep(ctx)
+	})
+	return result
+}
+
+// withSweepLease runs fn under the cluster-wide gc-sweep lease: a SHORT lock
+// renewed by a heartbeat while fn works. It reports whether fn ran; false
+// with a nil error means another holder has the lease.
+//
+// The defers run LIFO, so on any return path they execute as:
+//
+//	sweepCancel() → stop the heartbeat and FENCE the destructive loops
+//	hbWG.Wait()   → join the heartbeat goroutine (no leak, no late renew)
+//	ReleaseLock() → free the lock (holder-checked no-op if it was stolen)
+//
+// hbWG.Wait is registered before the goroutine is spawned, so every return
+// path still joins the heartbeat. The heartbeat fences (cancels the context
+// fn receives) the moment it can no longer prove we hold the lease, so a
+// successor that legitimately steals an expired lease can never run its
+// destructive deletes concurrently with ours; every ctx-aware op in fn
+// honours the fence and the per-item boundary checks cover the KV deletes
+// that take no context.
+func (gc *blobGC) withSweepLease(ctx context.Context, fn func(ctx context.Context)) (bool, error) {
 	acquired, err := gc.store.TryAcquireLock("gc-sweep", gc.holderID, gcLeaseTTL)
 	if err != nil {
 		gc.log.Warn().Err(err).Msg("gc: failed to acquire sweep lock")
-		return GCResult{}
+		return false, err
 	}
 	if !acquired {
 		gc.log.Info().Msg("gc: another pod holds the sweep lock, skipping this cycle")
-		return GCResult{}
+		return false, nil
 	}
 
-	// Sweep lease: hold a SHORT lock renewed by a heartbeat while we work.
-	// The defers below run LIFO, so on any return path they execute as:
-	//   sweepCancel() → stop the heartbeat and FENCE the destructive loops
-	//   hbWG.Wait()   → join the heartbeat goroutine (no leak, no late renew)
-	//   ReleaseLock() → free the lock (holder-checked no-op if it was stolen)
-	// hbWG.Wait is registered before the goroutine is spawned, so every
-	// early-return path below still joins the heartbeat. The heartbeat fences
-	// (cancels sweepCtx) the moment it can no longer prove we hold the lease,
-	// so a successor that legitimately steals an expired lease can never run
-	// its destructive deletes concurrently with ours. Reassigning ctx to the
-	// cancellable child makes every ctx-aware op below honour the fence; the
-	// per-item boundary checks cover the KV deletes that take no context.
 	defer gc.store.ReleaseLock("gc-sweep", gc.holderID)
 	var hbWG sync.WaitGroup
 	defer hbWG.Wait()
@@ -241,8 +290,12 @@ func (gc *blobGC) Run(ctx context.Context) GCResult {
 		defer hbWG.Done()
 		gc.renewLeaseUntilDone(sweepCtx, sweepCancel)
 	}()
-	ctx = sweepCtx
+	fn(sweepCtx)
+	return true, nil
+}
 
+// sweep is one full GC pass under the lease the caller holds.
+func (gc *blobGC) sweep(ctx context.Context) GCResult {
 	start := time.Now()
 	result := GCResult{}
 
@@ -251,6 +304,7 @@ func (gc *blobGC) Run(ctx context.Context) GCResult {
 	finalize := func() {
 		result.Duration = time.Since(start)
 		GCRunDuration.Observe(result.Duration.Seconds())
+		GCRunBlobsScanned.Add(float64(result.BlobsScanned))
 	}
 
 	// One raw walk serves the whole sweep: the reference set and residue
@@ -307,76 +361,18 @@ func (gc *blobGC) Run(ctx context.Context) GCResult {
 	// (2) Internal residue sweep: reap KV entries and S3 blobs whose owning
 	// space no longer exists in oc-spaces (crash-mid-delete / best-effort
 	// delete residue, including anything identity reaping above could not
-	// finish). Pure internal consistency — no identity signal needed.
+	// finish). Pure internal consistency - no identity signal needed.
 	gc.reconcileResidue(ctx, liveSpaceIDs, uploads, cutoff, &result)
 
 	for _, space := range spaces {
 		if ctx.Err() != nil {
-			break // sweep lease lost — stop before touching another space
+			break // sweep lease lost - stop before touching another space
 		}
-		refs, err := gc.buildSpaceReferenceSet(space.ID, uploads)
-		if err != nil {
-			gc.log.Error().Err(err).Str("space_id", space.ID).Msg("gc: failed to build reference set for space, skipping")
-			GCErrors.Inc()
-			result.Errors++
-			continue
-		}
+		gc.checkSpaceRoot(ctx, space, cutoff, &result)
+		gc.sweepSpaceBlobs(ctx, space.ID, uploads, cutoff, &result)
 
-		gc.log.Debug().Str("space_id", space.ID).Int("referenced_blobs", len(refs)).Msg("gc: space reference set built")
-
-		blobs, err := gc.blob.ListBlobs(ctx, space.ID+"/")
-		if err != nil {
-			gc.log.Error().Err(err).Str("space_id", space.ID).Msg("gc: failed to list blobs for space")
-			GCErrors.Inc()
-			result.Errors++
-			continue
-		}
-
-		for _, blob := range blobs {
-			if ctx.Err() != nil {
-				break // sweep lease lost mid-space — stop deleting immediately
-			}
-			result.BlobsScanned++
-			GCBlobsScanned.Inc()
-
-			if refs[blob.Key] {
-				continue
-			}
-
-			if !blob.LastModified.IsZero() && blob.LastModified.After(cutoff) {
-				gc.log.Debug().
-					Str("key", blob.Key).
-					Time("last_modified", blob.LastModified).
-					Msg("gc: orphan too young, skipping")
-				continue
-			}
-
-			if gc.opts.GCDryRun {
-				result.WouldDelete++
-				GCWouldDelete.Inc()
-				gc.log.Info().
-					Str("key", blob.Key).
-					Int64("size", blob.Size).
-					Time("last_modified", blob.LastModified).
-					Msg("gc: would delete orphaned blob (dry-run)")
-			} else {
-				if err := gc.blob.Delete(ctx, blob.Key); err != nil {
-					gc.log.Error().Err(err).Str("key", blob.Key).Msg("gc: failed to delete orphaned blob")
-					GCErrors.Inc()
-					result.Errors++
-					continue
-				}
-				result.BlobsDeleted++
-				GCBlobsDeleted.Inc()
-				gc.log.Info().
-					Str("key", blob.Key).
-					Int64("size", blob.Size).
-					Msg("gc: deleted orphaned blob")
-			}
-		}
-
-		result.ChildrenReconciled += gc.reconcileChildren(ctx, space.ID)
-		result.TrashReconciled += gc.reconcileTrash(ctx, space.ID, cutoff)
+		result.ChildrenReconciled += gc.reconcileChildren(ctx, space.ID, &result)
+		result.TrashReconciled += gc.reconcileTrash(ctx, space.ID, cutoff, &result)
 	}
 
 	gc.cleanExpiredUploads(ctx, uploadEntries, &result)
@@ -385,7 +381,7 @@ func (gc *blobGC) Run(ctx context.Context) GCResult {
 	// marker per key; uploads churn orders of magnitude faster than any
 	// other bucket, so without compaction the markers come to dominate
 	// every WatchAll-based uploads listing (sampler, GC, per-space scans).
-	// Skip on a fenced (lease-lost) sweep — the successor will compact.
+	// Skip on a fenced (lease-lost) sweep - the successor will compact.
 	if !gc.opts.GCDryRun && ctx.Err() == nil {
 		if err := gc.store.PurgeDeletedUploads(); err != nil {
 			gc.log.Warn().Err(err).Msg("gc: failed to purge upload tombstones")
@@ -402,12 +398,17 @@ func (gc *blobGC) Run(ctx context.Context) GCResult {
 		Int("would_delete", result.WouldDelete).
 		Int("expired_uploads_cleaned", result.ExpiredUploadsCleaned).
 		Int("corrupt_uploads_reaped", result.CorruptUploadsReaped).
+		Int("upload_sessions_abandoned", result.UploadSessionsAbandoned).
 		Int("children_reconciled", result.ChildrenReconciled).
 		Int("trash_reconciled", result.TrashReconciled).
 		Int("orphan_personal_spaces_deleted", result.OrphanPersonalSpacesDeleted).
 		Int("orphan_project_spaces_surfaced", result.OrphanProjectSpaces).
+		Int("candidates_rescued", result.CandidatesRescued).
+		Int("candidates_deferred", result.CandidatesDeferred).
 		Int("residue_keys_deleted", result.ResidueKeysDeleted).
 		Int("residue_blobs_deleted", result.ResidueBlobsDeleted).
+		Int("rootless_spaces", result.RootlessSpaces).
+		Int("rootless_spaces_repaired", result.RootlessSpacesRepaired).
 		Int("errors", result.Errors).
 		Dur("duration", result.Duration).
 		Msg("gc: sweep completed")
@@ -418,7 +419,7 @@ func (gc *blobGC) Run(ctx context.Context) GCResult {
 // renewLeaseUntilDone is the sweep-lease heartbeat. While the sweep runs it
 // renews the SHORT gc-sweep lease every gcLeaseRenewInterval, so a live holder
 // keeps the lock while a holder that dies simply stops renewing and lets the
-// lease lapse within gcLeaseTTL. It FENCES the sweep — cancel() — the moment it
+// lease lapse within gcLeaseTTL. It FENCES the sweep - cancel() - the moment it
 // can no longer prove we still hold the lease, so a successor that legitimately
 // steals an expired lease never runs its destructive deletes concurrently with
 // ours (the regression guard: no two live sweepers). It fences when either:
@@ -429,7 +430,7 @@ func (gc *blobGC) Run(ctx context.Context) GCResult {
 //     lease, so it must stop deleting.
 //
 // It returns when the sweep context is done (sweep finished, or already fenced
-// — the second cancel from Run's defer is a harmless no-op).
+// - the second cancel from Run's defer is a harmless no-op).
 func (gc *blobGC) renewLeaseUntilDone(ctx context.Context, cancel context.CancelFunc) {
 	ticker := time.NewTicker(gcLeaseRenewInterval)
 	defer ticker.Stop()
@@ -470,7 +471,7 @@ func (gc *blobGC) renewLeaseUntilDone(ctx context.Context, cancel context.Cancel
 // reapIdentityOrphans deletes spaces whose owner is no longer a live user.
 // Personal spaces are reaped through the standard DeleteStorageSpace path
 // (gc.reapSpace); orphaned project/virtual spaces are only SURFACED (logged +
-// counted on a gauge) for manual review, never auto-deleted — a shared space
+// counted on a gauge) for manual review, never auto-deleted - a shared space
 // outlives the deprovisioning of the single user who happened to create it.
 //
 // Safety: identity reaping is skipped entirely when the resolver is nil
@@ -480,7 +481,7 @@ func (gc *blobGC) renewLeaseUntilDone(ctx context.Context, cancel context.Cancel
 // the map is "unknown" and is never reaped. This makes it impossible for a
 // degraded identity backend to delete a live user's space.
 //
-// Visibility: per-owner "unknown" answers used to vanish — the whole
+// Visibility: per-owner "unknown" answers used to vanish - the whole
 // sweep reported a clean zero. The kvfs_gc_identity_unknown_owners gauge now
 // records how many owners ended the sweep unclassified, and the FIRST sweep
 // after a restart applies a bounded resolver warm-up retry (see resolveLiveness)
@@ -509,9 +510,9 @@ func (gc *blobGC) reapIdentityOrphans(ctx context.Context, spaces []*SpaceEntry,
 	liveness, err := gc.resolveLiveness(ctx, owners, firstSweep)
 	if err != nil {
 		// Whole-lookup failure: skip reaping (unchanged safety) but make the
-		// degradation visible — every owner is unknown this sweep.
+		// degradation visible - every owner is unknown this sweep.
 		gc.log.Warn().Err(err).Int("unknown_owners", len(owners)).
-			Msg("gc: identity reaping skipped (resolver unavailable) — no spaces reaped this cycle")
+			Msg("gc: identity reaping skipped (resolver unavailable) - no spaces reaped this cycle")
 		GCIdentityReapingSkipped.Inc()
 		GCIdentityUnknownOwners.Set(float64(len(owners)))
 		return
@@ -605,7 +606,7 @@ var gcResolverWarmupInterval = 10 * time.Second
 // pausing gcResolverWarmupInterval between tries (honouring ctx cancellation).
 //
 // This is a RESOLVER-RPC retry (gateway / GetUser), explicitly NOT a
-// KV-consistency retry — the standing kvfs guard forbids driver-side retries
+// KV-consistency retry - the standing kvfs guard forbids driver-side retries
 // against NATS KV, never against the identity backend. Retrying is safe: a
 // genuinely dead user returns a *determined* false (present in the map), never
 // "unknown"; only transient backend failures leave an owner absent, so a retry
@@ -653,233 +654,144 @@ func allOwnersClassified(owners []string, liveness map[string]bool) bool {
 	return true
 }
 
-// reconcileResidue reaps data whose owning space no longer exists in
-// oc-spaces. This covers crash-mid-DeleteStorageSpace and best-effort delete
-// failures (deleteSpaceContents discards per-item errors), plus anything the
-// identity-reaping pass above could not finish. It needs NO identity signal —
-// a node/blob whose space is gone is unambiguously stale.
-//
-// Memory discipline mirrors the rest of GC: it never enumerates the whole
-// system. Ghost spaces are discovered cheaply — from the S3 top-level prefix
-// list and the already-loaded uploads slice — and each ghost is then cleaned
-// with per-space (bounded) reads, so peak memory stays proportional to the
-// largest single ghost space, not the total node count.
-func (gc *blobGC) reconcileResidue(ctx context.Context, liveSpaceIDs map[string]struct{}, uploads []*UploadSession, cutoff time.Time, result *GCResult) {
-	isLive := func(spaceID string) bool {
-		_, ok := liveSpaceIDs[spaceID]
-		return ok
-	}
-
-	// Discover ghost space IDs cheaply: S3 prefixes (one delimiter list) plus
-	// any in-flight upload whose space is gone (uploads are already in memory).
-	ghosts := map[string]struct{}{}
-	prefixes, err := gc.blob.ListSpacePrefixes(ctx)
+// sweepSpaceBlobs forms and executes one space's blob-delete verdict under a
+// write-stability gate: the space's reference-subset leader sequences must be
+// identical before the reference build and at the verdict. Any cross-bucket
+// reference move (restore, delete, version restore) writes into a gated
+// subset, so a changed capture means the listings may have straddled a move -
+// rebuild once; still moving - defer this space's deletes to the next sweep.
+// A candidate deleted here was therefore provably unreferenced across its
+// whole verdict window. Writes after the final capture cannot resurrect a
+// candidate: every reference-writing path either mints a fresh blob (younger
+// than the cutoff) or re-references a blob that held a live entry throughout.
+func (gc *blobGC) sweepSpaceBlobs(ctx context.Context, spaceID string, uploads []*UploadSession, cutoff time.Time, result *GCResult) {
+	seqs, err := gc.store.SpaceRefSeqs(spaceID)
 	if err != nil {
-		gc.log.Error().Err(err).Msg("gc: residue sweep failed to list S3 space prefixes")
-		GCErrors.Inc()
-		result.Errors++
-	}
-	for _, sid := range prefixes {
-		if sid != "" && !isLive(sid) {
-			ghosts[sid] = struct{}{}
-		}
-	}
-	for _, u := range uploads {
-		if u.SpaceID != "" && !isLive(u.SpaceID) {
-			ghosts[u.SpaceID] = struct{}{}
-		}
-	}
-
-	for sid := range ghosts {
-		if ctx.Err() != nil {
-			return // sweep lease lost — stop before reaping another ghost space
-		}
-		gc.reapGhostSpace(ctx, sid, cutoff, result)
-	}
-}
-
-// ghostResidueYoung reports whether any listed KV entry of the ghost space is
-// newer than the cutoff. tryCreateSpace writes the space entry LAST, so young
-// residue can be a space mid-creation (or a live write burst): wait a sweep.
-func (gc *blobGC) ghostResidueYoung(spaceID string, cutoff time.Time) (bool, error) {
-	nodes, err := gc.store.ListNodesBySpace(spaceID)
-	if err != nil {
-		return false, err
-	}
-	for _, n := range nodes {
-		if time.Unix(0, n.MTime).After(cutoff) {
-			return true, nil
-		}
-	}
-	versions, err := gc.store.ListVersionsBySpace(spaceID)
-	if err != nil {
-		return false, err
-	}
-	for _, v := range versions {
-		// SnapshotTime is write-stamped; MTime is client-settable content time.
-		if v.SnapshotTime != 0 && time.Unix(0, v.SnapshotTime).After(cutoff) {
-			return true, nil
-		}
-	}
-	trash, err := gc.store.ListTrash(spaceID)
-	if err != nil {
-		return false, err
-	}
-	for _, t := range trash {
-		if time.Unix(t.DeletionTime, 0).After(cutoff) {
-			return true, nil
-		}
-	}
-	ups, err := gc.store.ListUploadsBySpace(spaceID)
-	if err != nil {
-		return false, err
-	}
-	for _, u := range ups {
-		if time.Unix(u.Expires-int64(uploadSessionTTL/time.Second), 0).After(cutoff) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// reapGhostSpace removes all KV metadata and S3 blobs for a single space that
-// no longer exists in oc-spaces. All reads are per-space (bounded). The ghost
-// verdict comes from a listing a replica may serve stale, so it is confirmed
-// at the leader first, and young residue waits a sweep: tryCreateSpace writes
-// the space entry LAST, so a space mid-creation has nodes and children before
-// oc-spaces knows it. The S3 blob delete honours the age cutoff as a second belt.
-func (gc *blobGC) reapGhostSpace(ctx context.Context, spaceID string, cutoff time.Time, result *GCResult) {
-	if ctx.Err() != nil {
-		return // sweep lease lost — do not begin reaping this ghost space
-	}
-	if _, found, err := gc.store.GetSpaceAuthoritative(spaceID); err != nil {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: ghost leader confirm failed; skipping space this sweep")
+		gc.log.Error().Err(err).Str("space_id", spaceID).Msg("gc: failed to read reference sequences, skipping space")
 		GCErrors.Inc()
 		result.Errors++
 		return
-	} else if found {
-		gc.log.Warn().Str("space_id", spaceID).Msg("gc: ghost verdict refuted at the leader; skipping space")
-		return
 	}
-	if young, err := gc.ghostResidueYoung(spaceID, cutoff); err != nil {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: ghost residue age check failed; skipping space this sweep")
+
+	refs, err := gc.buildSpaceReferenceSet(spaceID, uploads)
+	if err != nil {
+		gc.log.Error().Err(err).Str("space_id", spaceID).Msg("gc: failed to build reference set for space, skipping")
 		GCErrors.Inc()
 		result.Errors++
 		return
-	} else if young {
-		gc.log.Info().Str("space_id", spaceID).Msg("gc: ghost residue younger than the cutoff; skipping space this sweep")
-		return
-	}
-	dryRun := gc.opts.GCDryRun
-
-	delKey := func() {
-		if dryRun {
-			result.WouldDelete++
-			GCWouldDelete.Inc()
-			return
-		}
-		result.ResidueKeysDeleted++
-		GCResidueKeysDeleted.Inc()
 	}
 
-	if nodes, err := gc.store.ListNodesBySpace(spaceID); err == nil {
-		for _, n := range nodes {
-			if ctx.Err() != nil {
-				return // fenced mid-ghost — stop deleting KV entries
-			}
-			if !dryRun {
-				gc.store.DeleteNode(n.SpaceID, n.ID)
-				if n.Type == NodeTypeDir {
-					gc.store.DeleteChildren(n.SpaceID, n.ID)
-				}
-			}
-			delKey()
-		}
-	} else {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: residue sweep failed to list nodes for ghost space")
-	}
-	if versions, err := gc.store.ListVersionsBySpace(spaceID); err == nil {
-		for _, v := range versions {
-			if ctx.Err() != nil {
-				return
-			}
-			if !dryRun {
-				gc.store.DeleteVersion(v.SpaceID, v.NodeID, v.Key)
-			}
-			delKey()
-		}
-	} else {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: residue sweep failed to list versions for ghost space")
-	}
-	if trash, err := gc.store.ListTrash(spaceID); err == nil {
-		for _, t := range trash {
-			if ctx.Err() != nil {
-				return
-			}
-			if !dryRun {
-				gc.store.DeleteTrash(t.SpaceID, t.Key)
-			}
-			delKey()
-		}
-	} else {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: residue sweep failed to list trash for ghost space")
-	}
-	if ups, err := gc.store.ListUploadsBySpace(spaceID); err == nil {
-		for _, u := range ups {
-			if ctx.Err() != nil {
-				return
-			}
-			if !dryRun {
-				if u.S3MultipartID != "" {
-					gc.blob.AbortMultipartUpload(ctx, BlobKey(u.SpaceID, u.BlobID), u.S3MultipartID)
-				}
-				gc.store.DeleteUpload(u.ID)
-				if gc.uploadCache != nil {
-					if err := gc.uploadCache.Drop(u.ID); err != nil {
-						gc.log.Warn().Err(err).Str("session_id", u.ID).Msg("gc: ghost reap failed to drop staged upload bytes")
-					}
-				}
-			}
-			delKey()
-		}
-	} else {
-		gc.log.Warn().Err(err).Str("space_id", spaceID).Msg("gc: residue sweep failed to list uploads for ghost space")
-	}
+	gc.log.Debug().Str("space_id", spaceID).Int("referenced_blobs", len(refs)).Msg("gc: space reference set built")
 
-	// Bulk-reap every S3 object under the ghost prefix (age-gated). This
-	// covers both node-referenced blobs and any blob whose node delete already
-	// succeeded — the whole prefix belongs to a space that no longer exists.
 	blobs, err := gc.blob.ListBlobs(ctx, spaceID+"/")
 	if err != nil {
-		gc.log.Error().Err(err).Str("space_id", spaceID).Msg("gc: residue sweep failed to list blobs for ghost space")
+		gc.log.Error().Err(err).Str("space_id", spaceID).Msg("gc: failed to list blobs for space")
 		GCErrors.Inc()
 		result.Errors++
 		return
 	}
-	for _, b := range blobs {
-		if ctx.Err() != nil {
-			return // fenced mid-ghost — stop deleting blobs
-		}
-		if !b.LastModified.IsZero() && b.LastModified.After(cutoff) {
-			continue // too young — never reap an in-flight provision
-		}
-		if dryRun {
-			result.WouldDelete++
-			GCWouldDelete.Inc()
-			gc.log.Info().Str("key", b.Key).Msg("gc: would reap residual blob of deleted space (dry-run)")
+
+	var candidates []BlobInfo
+	for _, blob := range blobs {
+		result.BlobsScanned++
+		GCBlobsScanned.Inc()
+
+		if refs[blob.Key] {
 			continue
 		}
-		if err := gc.blob.Delete(ctx, b.Key); err != nil {
-			gc.log.Error().Err(err).Str("key", b.Key).Msg("gc: failed to delete residual blob")
+
+		if !blob.LastModified.IsZero() && blob.LastModified.After(cutoff) {
+			gc.log.Debug().
+				Str("key", blob.Key).
+				Time("last_modified", blob.LastModified).
+				Msg("gc: orphan too young, skipping")
+			continue
+		}
+		candidates = append(candidates, blob)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	check, err := gc.store.SpaceRefSeqs(spaceID)
+	if err != nil {
+		gc.log.Error().Err(err).Str("space_id", spaceID).Msg("gc: failed to re-read reference sequences, keeping candidates")
+		GCErrors.Inc()
+		result.Errors++
+		return
+	}
+	if check != seqs {
+		// References moved while the verdict formed: rebuild once inside a
+		// fresh capture.
+		seqs = check
+		refs, err = gc.buildSpaceReferenceSet(spaceID, uploads)
+		if err != nil {
+			gc.log.Error().Err(err).Str("space_id", spaceID).Msg("gc: failed to rebuild reference set, keeping candidates")
+			GCErrors.Inc()
+			result.Errors++
+			return
+		}
+		rescreened := candidates[:0]
+		rescued := 0
+		for _, blob := range candidates {
+			if refs[blob.Key] {
+				rescued++
+				continue
+			}
+			rescreened = append(rescreened, blob)
+		}
+		if rescued > 0 {
+			result.CandidatesRescued += rescued
+			GCCandidatesKept.WithLabelValues(gc.opts.BucketPrefix, "rebuild-caught").Add(float64(rescued))
+			gc.log.Info().Str("space_id", spaceID).Int("rescued", rescued).
+				Msg("gc: rebuild found live references for delete candidates")
+		}
+		candidates = rescreened
+		if len(candidates) == 0 {
+			return
+		}
+		check, err = gc.store.SpaceRefSeqs(spaceID)
+		if err != nil {
+			gc.log.Error().Err(err).Str("space_id", spaceID).Msg("gc: failed to re-read reference sequences after rebuild, keeping candidates")
+			GCErrors.Inc()
+			result.Errors++
+			return
+		}
+		if check != seqs {
+			result.CandidatesDeferred += len(candidates)
+			GCCandidatesKept.WithLabelValues(gc.opts.BucketPrefix, "write-conflict-deferred").Add(float64(len(candidates)))
+			gc.log.Info().Str("space_id", spaceID).Int("deferred", len(candidates)).
+				Msg("gc: concurrent reference writes, deferring the space's blob deletes to the next sweep")
+			return
+		}
+	}
+
+	for _, blob := range candidates {
+		if ctx.Err() != nil {
+			return // sweep lease lost mid-space - stop deleting immediately
+		}
+		if gc.opts.GCDryRun {
+			result.WouldDelete++
+			GCWouldDelete.Inc()
+			gc.log.Info().
+				Str("key", blob.Key).
+				Int64("size", blob.Size).
+				Time("last_modified", blob.LastModified).
+				Msg("gc: would delete orphaned blob (dry-run)")
+			continue
+		}
+		if err := gc.blob.Delete(ctx, blob.Key); err != nil {
+			gc.log.Error().Err(err).Str("key", blob.Key).Msg("gc: failed to delete orphaned blob")
 			GCErrors.Inc()
 			result.Errors++
 			continue
 		}
-		result.ResidueBlobsDeleted++
-		GCResidueBlobsDeleted.Inc()
-	}
-	if !dryRun && (result.ResidueKeysDeleted > 0 || result.ResidueBlobsDeleted > 0) {
-		gc.log.Info().Str("space_id", spaceID).Msg("gc: reaped residue of a deleted space")
+		result.BlobsDeleted++
+		GCBlobsDeleted.Inc()
+		gc.log.Info().
+			Str("key", blob.Key).
+			Int64("size", blob.Size).
+			Msg("gc: deleted orphaned blob")
 	}
 }
 
@@ -927,62 +839,4 @@ func (gc *blobGC) buildSpaceReferenceSet(spaceID string, uploads []*UploadSessio
 	}
 
 	return refs, nil
-}
-
-// cleanExpiredUploads reaps dead upload sessions and aborts any associated
-// S3 multipart uploads. Three classes are reaped:
-//   - expired:   the session is past its Expires stamp;
-//   - no-expiry: the session has no Expires stamp (legacy/partial write)
-//     and its KV revision is older than the session TTL;
-//   - corrupt:   the stored value no longer unmarshals and its KV revision
-//     is older than the session TTL.
-//
-// The latter two are age-gated on the server-side Created timestamp so a
-// fresh in-flight session can never be reaped; a zero Created never reaps.
-// Staged upload bodies need no explicit cleanup here: the NATS staging
-// stream expires them via MaxAge (default equals the session TTL — keep
-// the two in lockstep) and disk staging is pod-local emptyDir.
-func (gc *blobGC) cleanExpiredUploads(ctx context.Context, entries []*UploadEntry, result *GCResult) {
-	now := time.Now()
-	nowUnix := now.Unix()
-	ttlCutoff := now.Add(-uploadSessionTTL)
-
-	for _, e := range entries {
-		if ctx.Err() != nil {
-			return // sweep lease lost — stop reaping upload sessions
-		}
-		var reason string
-		switch {
-		case e.Session != nil && e.Session.Expires > 0 && e.Session.Expires < nowUnix:
-			reason = "expired"
-		case e.Session != nil && e.Session.Expires == 0 && !e.Created.IsZero() && e.Created.Before(ttlCutoff):
-			reason = "no-expiry"
-		case e.Session == nil && !e.Created.IsZero() && e.Created.Before(ttlCutoff):
-			reason = "corrupt"
-		default:
-			continue
-		}
-
-		if gc.opts.GCDryRun {
-			result.WouldDelete++
-			GCWouldDelete.Inc()
-			gc.log.Info().Str("session_id", e.Key).Str("reason", reason).Msg("gc: would reap upload session (dry-run)")
-			continue
-		}
-
-		if e.Session != nil && e.Session.S3MultipartID != "" {
-			gc.blob.AbortMultipartUpload(ctx, BlobKey(e.Session.SpaceID, e.Session.BlobID), e.Session.S3MultipartID)
-		}
-		// The bucket key is the session ID, so one delete path covers both
-		// parseable and corrupt entries.
-		gc.store.DeleteUpload(e.Key)
-		if reason == "corrupt" {
-			result.CorruptUploadsReaped++
-			GCCorruptUploadsReaped.Inc()
-		} else {
-			result.ExpiredUploadsCleaned++
-			GCExpiredUploadsCleaned.Inc()
-		}
-		gc.log.Debug().Str("session_id", e.Key).Str("reason", reason).Msg("gc: reaped upload session")
-	}
 }

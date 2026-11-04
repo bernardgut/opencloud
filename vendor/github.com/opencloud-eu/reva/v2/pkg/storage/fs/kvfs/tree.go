@@ -98,7 +98,7 @@ func (d *kvfsDriver) propagateOneAncestor(spaceID, nodeID string, delta int64) (
 	case err == nil:
 		return nextID, true
 	case getErr:
-		// GetNode failed: byte-identical with the pre-refactor path — no drift
+		// GetNode failed: byte-identical with the pre-refactor path - no drift
 		// counter and no exhaustion counter (CASExhausted only fires when the
 		// loop exhausts on CAS conflicts, which a GetNode error short-circuits).
 		return "", false
@@ -123,7 +123,7 @@ func (d *kvfsDriver) propagateOneAncestor(spaceID, nodeID string, delta int64) (
 // with a BadRequest so a pathological tree can never threaten the runtime
 // stack (recursion frames are bounded by the configured depth, constant
 // per deployment). Only the depth violation
-// propagates as an error — per-item store/blob failures stay best-effort,
+// propagates as an error - per-item store/blob failures stay best-effort,
 // exactly as before.
 //
 // Deletion is bottom-up (a child dir's subtree is deleted before the child

@@ -38,7 +38,7 @@ const (
 )
 
 // NodeEntry represents a file or directory node stored in the KV store.
-// All metadata is stored inline — no filesystem xattrs or sidecar files.
+// All metadata is stored inline - no filesystem xattrs or sidecar files.
 type NodeEntry struct {
 	ID       string   `msgpack:"id"`  // UUID of this node
 	SpaceID  string   `msgpack:"sid"` // UUID of the owning space

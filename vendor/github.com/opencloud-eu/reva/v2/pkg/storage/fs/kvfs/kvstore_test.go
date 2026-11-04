@@ -258,13 +258,13 @@ func TestEnsureReplicas_NeverDowngrades(t *testing.T) {
 // ensureMaxValueSize widens an existing KV bucket's MaxValueSize so a helm
 // upgrade that raises STORAGE_USERS_KVFS_CHILDREN_MAX_VALUE_SIZE actually
 // takes effect on a bucket the Create path skipped. NATS server max_payload
-// is the hard upstream ceiling — if it is lower than desired the
+// is the hard upstream ceiling - if it is lower than desired the
 // UpdateStream call surfaces an error, which the caller logs as WARNING+HINT.
 
 const desiredMaxValueSize int32 = 16 * 1024 * 1024
 
 func TestEnsureMaxValueSize_NoOpWhenDesiredIsZero(t *testing.T) {
-	// statusResult is nil — if Status() were consulted the test would crash.
+	// statusResult is nil - if Status() were consulted the test would crash.
 	kv := &mockKVStatusProvider{}
 	js := &mockStreamUpdater{}
 
@@ -311,7 +311,7 @@ func TestEnsureMaxValueSize_StreamInfoError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error from StreamInfo(), got nil")
 	}
-	// Belt-and-braces — the wrapped message must point at the KV_<bucket>
+	// Belt-and-braces - the wrapped message must point at the KV_<bucket>
 	// stream name so an operator can find the failing stream quickly.
 	if msg := err.Error(); !contains(msg, "KV_oc-children") {
 		t.Errorf("error message = %q, want substring %q", msg, "KV_oc-children")
@@ -384,7 +384,7 @@ func TestEnsureMaxValueSize_WidensWhenBelow(t *testing.T) {
 func TestEnsureMaxValueSize_WidensFromUnsetSentinel(t *testing.T) {
 	// NATS treats stream-level MaxMsgSize=-1 as "unlimited" at the stream
 	// layer, but the server-level max_payload still caps the publish. So
-	// we must still widen to the explicit desired value — the sentinel
+	// we must still widen to the explicit desired value - the sentinel
 	// alone is not enough to make the children bucket safe.
 	kv := &mockKVStatusProvider{
 		statusResult: &mockKVStatus{bucket: "oc-children"},
@@ -444,7 +444,7 @@ func contains(haystack, needle string) bool {
 }
 
 // ensureChildrenValueSize downgrades an ensure failure to a structured
-// warning (bucket + requested size + hint fields) — the non-fatal contract
+// warning (bucket + requested size + hint fields) - the non-fatal contract
 // the old WARNING+HINT prints documented. Uses the same mock seams as the
 // ensureMaxValueSize tests, so the rejection is deterministic.
 func TestEnsureChildrenValueSize_RejectionLogsStructuredWarning(t *testing.T) {
@@ -477,7 +477,7 @@ func TestEnsureChildrenValueSize_RejectionLogsStructuredWarning(t *testing.T) {
 	}
 }
 
-// The success path must stay silent — the warning fires only on rejection.
+// The success path must stay silent - the warning fires only on rejection.
 func TestEnsureChildrenValueSize_SuccessLogsNothing(t *testing.T) {
 	kv := &mockKVStatusProvider{
 		statusResult: &mockKVStatus{bucket: "oc-children"},

@@ -63,6 +63,12 @@ type Options struct {
 	// request for the shared 30 s context wait. Zero means the package default.
 	AuthoritativeReadTimeout time.Duration `mapstructure:"authoritative_read_timeout"`
 
+	// ListingTimeout bounds a whole KV listing drain. A listing that cannot
+	// prove completeness within it fails loudly instead of pinning its caller;
+	// GC treats that as skip-this-space-this-sweep. Zero means the package
+	// default.
+	ListingTimeout time.Duration `mapstructure:"listing_timeout"`
+
 	// MaxDeleteDepth bounds how many directory levels a recursive delete
 	// (trash purge, space delete) will traverse below the delete root.
 	// Exceeding it fails the operation with a BadRequest instead of
@@ -92,7 +98,7 @@ type Options struct {
 
 	// UploadNATSStream is the JetStream stream name for the NATS backend.
 	// The stream is created at first use if missing. Defaults to
-	// "{BucketPrefix}-uploads-stream" — different kvfs instances (e.g.
+	// "{BucketPrefix}-uploads-stream" - different kvfs instances (e.g.
 	// storage-users with prefix "oc-" vs. storage-system with "sys-") get
 	// distinct names by default and don't collide.
 	UploadNATSStream string `mapstructure:"upload_nats_stream"`
@@ -108,13 +114,13 @@ type Options struct {
 	UploadNATSStorage string `mapstructure:"upload_nats_storage"`
 
 	// UploadNATSReplicas is the JetStream replica count for the upload
-	// stream. Defaults to 1 — TUS resume is the correctness safety net
+	// stream. Defaults to 1 - TUS resume is the correctness safety net
 	// for replica loss on transient upload bodies; R=3 would 3x the write
 	// amplification for no real benefit on this workload.
 	UploadNATSReplicas int `mapstructure:"upload_nats_replicas"`
 
 	// UploadNATSMaxAge caps how long an abandoned upload can keep stream
-	// storage. Matches UploadSession TTL — defaults to 24h.
+	// storage. Matches UploadSession TTL - defaults to 24h.
 	UploadNATSMaxAge time.Duration `mapstructure:"upload_nats_max_age"`
 
 	// UploadNATSMaxBytes caps total stream size across all in-flight
@@ -128,13 +134,6 @@ type Options struct {
 	// are split into multiple messages. Defaults to 8 MiB.
 	UploadNATSMaxChunkBytes int `mapstructure:"upload_nats_max_chunk_bytes"`
 
-	// SmallFileThreshold is the byte size below which the blobstore
-	// uploads files via a single S3 PutObject; above this, multipart is
-	// used. Default 16 MiB. Multipart adds ~80 ms overhead (Init + Part +
-	// Complete vs a single Put), which is significant for the small-file
-	// workloads that dominate mirall sync traffic.
-	SmallFileThreshold int64 `mapstructure:"small_file_threshold"`
-
 	// Behavior
 	DisableVersioning bool `mapstructure:"disable_versioning"`
 	MaxVersions       int  `mapstructure:"max_versions"`
@@ -145,6 +144,11 @@ type Options struct {
 	GCDryRun     bool   `mapstructure:"gc_dry_run"`
 	GCMinAge     string `mapstructure:"gc_min_age"`
 	GCRunOnStart bool   `mapstructure:"gc_run_on_start"`
+
+	// GCUploadReapInterval is how often expired upload sessions are reaped
+	// between full sweeps (compaction, then the reap, under the sweep lease).
+	// "0" leaves them to the sweep alone.
+	GCUploadReapInterval string `mapstructure:"gc_upload_reap_interval"`
 
 	// Identity-orphan reaping (GC). The driver resolves space-owner liveness
 	// through the CS3 gateway acting as the configured service account. When
@@ -168,7 +172,7 @@ func parseConfig(m map[string]interface{}) (*Options, error) {
 
 // resolveMaxCASRetries returns the configured CAS retry bound, or the
 // package default when unset (<= 0). Single source of truth for the guard
-// used by both the driver and the KV store — defends against fixtures that
+// used by both the driver and the KV store - defends against fixtures that
 // build Options{} directly without invoking init().
 func resolveMaxCASRetries(o *Options) int {
 	if o != nil && o.MaxCASRetries > 0 {
@@ -185,6 +189,16 @@ func resolveAuthoritativeReadTimeout(o *Options) time.Duration {
 		return o.AuthoritativeReadTimeout
 	}
 	return defaultAuthoritativeReadTimeout
+}
+
+// resolveListingTimeout returns the configured listing drain bound, or the
+// package default when unset (<= 0). Same fixture-defense contract as
+// resolveMaxCASRetries.
+func resolveListingTimeout(o *Options) time.Duration {
+	if o != nil && o.ListingTimeout > 0 {
+		return o.ListingTimeout
+	}
+	return defaultListingTimeout
 }
 
 // resolveMaxDeleteDepth returns the configured recursive-delete depth
@@ -214,6 +228,9 @@ func (o *Options) init() {
 	if o.GCMinAge == "" {
 		o.GCMinAge = "24h"
 	}
+	if o.GCUploadReapInterval == "" {
+		o.GCUploadReapInterval = "1h"
+	}
 	if o.MaxCASRetries <= 0 {
 		o.MaxCASRetries = defaultMaxCASRetries
 	}
@@ -223,14 +240,14 @@ func (o *Options) init() {
 	if o.AuthoritativeReadTimeout <= 0 {
 		o.AuthoritativeReadTimeout = defaultAuthoritativeReadTimeout
 	}
+	if o.ListingTimeout <= 0 {
+		o.ListingTimeout = defaultListingTimeout
+	}
 	if o.UploadBackend == "" {
 		o.UploadBackend = "disk"
 	}
 	if o.UploadTmpDir == "" {
 		o.UploadTmpDir = "/var/lib/kvfs/uploads"
-	}
-	if o.SmallFileThreshold <= 0 {
-		o.SmallFileThreshold = 16 * 1024 * 1024 // 16 MiB
 	}
 	// NATS-backed upload-cache defaults. Only matter when UploadBackend=nats.
 	if o.UploadNATSStream == "" {
@@ -272,6 +289,12 @@ func (o *Options) GCIntervalDuration() time.Duration {
 // GCMinAgeDuration returns the parsed GC minimum age duration.
 func (o *Options) GCMinAgeDuration() time.Duration {
 	return parseDurationOrDefault(o.GCMinAge, 24*time.Hour)
+}
+
+// GCUploadReapIntervalDuration returns the parsed upload reap interval; zero
+// disables the ticker.
+func (o *Options) GCUploadReapIntervalDuration() time.Duration {
+	return parseDurationOrDefault(o.GCUploadReapInterval, time.Hour)
 }
 
 // S3ConfigComplete returns true if all required S3 configuration is provided.

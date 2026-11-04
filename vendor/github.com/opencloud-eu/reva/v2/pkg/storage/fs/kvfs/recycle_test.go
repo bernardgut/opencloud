@@ -782,7 +782,7 @@ func trashCases() []trashCase {
 
 func assertStillTrashed(t *testing.T, store *mockMetadataStore, key string) {
 	t.Helper()
-	if _, err := store.GetTrash("s1", key); err != nil {
+	if _, _, err := store.GetTrash("s1", key); err != nil {
 		t.Errorf("trash entry %s: %v, want it kept", key, err)
 	}
 }

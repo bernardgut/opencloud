@@ -37,7 +37,7 @@ import (
 // requestedSpaceIDOpaqueKeys are the opaque-map keys we accept as a
 // caller-supplied space ID hint. The gateway's CreateHome sends
 // "space_id" (with underscore); legacy / decomposedfs convention is
-// "spaceid". Accepting both is strictly additive — at most one will be
+// "spaceid". Accepting both is strictly additive - at most one will be
 // present in any given request.
 var requestedSpaceIDOpaqueKeys = []string{"space_id", "spaceid"}
 
@@ -57,25 +57,34 @@ func requestedSpaceID(req *provider.CreateStorageSpaceRequest) string {
 }
 
 // findExistingPersonal returns the (single) personal space owned by
-// ownerID, or nil if none exists. Used both as the dedup fast-path and
-// as the retry-after-CAS-conflict path in createPersonalSpace.
-func (d *kvfsDriver) findExistingPersonal(ownerID string) *SpaceEntry {
+// ownerID, or nil if none exists. The dedup fast-path in
+// CreateStorageSpace. Listing failures propagate: an existence check
+// that could not be verified must never report present or absent.
+func (d *kvfsDriver) findExistingPersonal(ownerID string) (*SpaceEntry, error) {
 	existing, err := d.store.ListSpaces(func(s *SpaceEntry) bool {
 		return s.Type == "personal" && s.Owner == ownerID
 	})
-	if err != nil || len(existing) == 0 {
-		return nil
+	if err != nil {
+		return nil, errors.Wrap(err, "kvfs: failed to list spaces for personal-space dedup")
 	}
-	return existing[0]
+	if len(existing) == 0 {
+		return nil, nil
+	}
+	return existing[0], nil
 }
+
+// errPersonalSpaceExists is the AlreadyExists shape for a personal space
+// that is (or is being) created, aligned with decomposedfs. Returned bare:
+// the storageprovider type-switches on the unwrapped error to map it to
+// CODE_ALREADY_EXISTS, which every CreateHome caller tolerates.
+const errPersonalSpaceExists = errtypes.AlreadyExists("kvfs: spaces: space already exists")
 
 // CreateStorageSpace creates a new storage space with a root directory
 // node. For type=personal the space ID is deterministically derived from
-// the owner's ID — this is what makes concurrent CreateHome calls
-// idempotent without a cross-pod lock: PutSpace(rev=0) acts as the
-// atomic exclusion. Two pods racing into the same deterministic ID will
-// see exactly one PutSpace succeed; the loser falls back through
-// findExistingPersonal and returns the winner's space.
+// the owner's ID - concurrent CreateHome calls need no cross-pod lock:
+// the rev=0 creates in tryCreateSpace act as the atomic exclusion.
+// Exactly one racer gets the created space back; every other caller gets
+// errtypes.AlreadyExists, matching decomposedfs.
 //
 // For type=project / type=share / etc. the caller may supply an explicit
 // ID via req.Opaque (key "space_id" or "spaceid"); otherwise a fresh
@@ -92,31 +101,27 @@ func (d *kvfsDriver) CreateStorageSpace(ctx context.Context, req *provider.Creat
 	}
 	ownerID := u.Id.OpaqueId
 
-	// Personal-space dedup: fast path + CAS-retry path. Two attempts
-	// suffice — the first races, the second observes the winner.
 	if spaceType == "personal" {
-		for attempt := 0; attempt < 2; attempt++ {
-			if existing := d.findExistingPersonal(ownerID); existing != nil {
-				d.log.Debug().Str("space_id", existing.ID).Str("type", spaceType).Str("owner", existing.Owner).Msg("personal space already exists, returning existing")
-				rootNode, _, _ := d.store.GetNode(existing.ID, existing.RootID)
-				return &provider.CreateStorageSpaceResponse{
-					Status:       &rpc.Status{Code: rpc.Code_CODE_OK},
-					StorageSpace: d.spaceToCS3(existing, rootNode),
-				}, nil
-			}
-			resp, err := d.tryCreateSpace(ctx, req, spaceType, ownerID, ownerID)
-			if err == nil {
-				return resp, nil
-			}
-			if errors.Cause(err) == ErrCASConflict {
-				// Lost the race; loop to surface the winner via findExistingPersonal.
-				CASRetries.WithLabelValues("create_personal_space").Inc()
-				continue
-			}
+		existing, err := d.findExistingPersonal(ownerID)
+		if err != nil {
 			return nil, err
 		}
-		CASExhausted.WithLabelValues("create_personal_space").Inc()
-		return nil, errors.New("kvfs: CreateStorageSpace(personal) failed to converge after retry")
+		if existing != nil {
+			d.log.Debug().Str("space_id", existing.ID).Str("owner", existing.Owner).Msg("personal space already exists")
+			return nil, errPersonalSpaceExists
+		}
+		resp, err := d.tryCreateSpace(ctx, req, spaceType, ownerID, ownerID)
+		if err == nil {
+			return resp, nil
+		}
+		if errors.Cause(err) == ErrCASConflict {
+			// A rev=0 conflict on the deterministic ID proves another creator
+			// holds it - decomposedfs's os.Mkdir EEXIST shape. No retry and no
+			// winner-visibility wait: convergence is the caller's concern.
+			d.log.Debug().Str("owner", ownerID).Msg("personal space create lost race to a concurrent creator")
+			return nil, errPersonalSpaceExists
+		}
+		return nil, err
 	}
 
 	spaceID := requestedSpaceID(req)
@@ -282,7 +287,7 @@ func (d *kvfsDriver) ListStorageSpaces(ctx context.Context, filter []*provider.L
 				continue
 			}
 		}
-		// Visibility check for the *caller* (ctx user) — independent of
+		// Visibility check for the *caller* (ctx user) - independent of
 		// TYPE_USER which constrains the *subject* being queried.
 		if !unrestricted && u != nil && s.Owner != u.Id.OpaqueId {
 			if !d.hasGrantForUser(rootNode, u) {
@@ -328,93 +333,6 @@ func (d *kvfsDriver) UpdateStorageSpace(ctx context.Context, req *provider.Updat
 		Status:       &rpc.Status{Code: rpc.Code_CODE_OK},
 		StorageSpace: d.spaceToCS3(space, rootNode),
 	}, nil
-}
-
-// DeleteStorageSpace deletes a storage space and all its contents.
-func (d *kvfsDriver) DeleteStorageSpace(ctx context.Context, req *provider.DeleteStorageSpaceRequest) error {
-	spaceID := req.GetId().GetOpaqueId()
-	if spaceID == "" {
-		return errtypes.BadRequest("missing space ID")
-	}
-	// The gateway sends composite IDs like "providerId$spaceId" — extract the raw space ID
-	if parsed, err := storagespace.ParseID(spaceID); err == nil && parsed.SpaceId != "" {
-		spaceID = parsed.SpaceId
-	}
-
-	space, _, err := d.store.GetSpace(spaceID)
-	if err != nil {
-		return err
-	}
-
-	// Detached commit context — recursive blob deletes + multipart aborts
-	// in deleteSpaceContents can take time; client cancellation must not
-	// interrupt the sweep. See [kvfsDriver.commitPhase].
-	commitCtx, cancel := d.commitPhase(ctx)
-	defer cancel()
-
-	if err := d.deleteSpaceContents(commitCtx, spaceID, space.RootID); err != nil {
-		return err
-	}
-
-	return d.store.DeleteSpace(spaceID)
-}
-
-// deleteSpaceContents removes all nodes, blobs, trash, versions, and uploads
-// belonging to a space. Called before deleting the space entry itself.
-// Returns an error only on a depth-bound violation (see
-// recursiveDeleteNodesAndBlobs); everything else stays best-effort.
-func (d *kvfsDriver) deleteSpaceContents(ctx context.Context, spaceID, rootID string) error {
-	if err := d.recursiveDeleteNodesAndBlobs(ctx, spaceID, rootID, 0); err != nil {
-		return err
-	}
-	d.store.DeleteNode(spaceID, rootID)
-	d.store.DeleteChildren(spaceID, rootID)
-
-	trashItems, err := d.store.ListTrash(spaceID)
-	if err == nil {
-		for _, t := range trashItems {
-			if t.Node.Type == NodeTypeDir {
-				// Trashed directories still have live nodes — clean them up
-				if err := d.recursiveDeleteNodesAndBlobs(ctx, spaceID, t.NodeID, 0); err != nil {
-					return err
-				}
-				d.store.DeleteNode(spaceID, t.NodeID)
-				d.store.DeleteChildren(spaceID, t.NodeID)
-			} else if t.Node.BlobID != "" {
-				d.blob.Delete(ctx, BlobKey(spaceID, t.Node.BlobID))
-			}
-			d.store.DeleteTrash(spaceID, t.Key)
-		}
-	}
-
-	versions, err := d.store.ListVersionsBySpace(spaceID)
-	if err == nil {
-		for _, v := range versions {
-			if v.BlobID != "" {
-				d.blob.Delete(ctx, BlobKey(spaceID, v.BlobID))
-			}
-			d.store.DeleteVersion(v.SpaceID, v.NodeID, v.Key)
-		}
-	}
-
-	uploads, err := d.store.ListUploadsBySpace(spaceID)
-	if err == nil {
-		for _, u := range uploads {
-			if u.S3MultipartID != "" {
-				d.blob.AbortMultipartUpload(ctx, BlobKey(spaceID, u.BlobID), u.S3MultipartID)
-			}
-			if u.BlobID != "" {
-				d.blob.Delete(ctx, BlobKey(spaceID, u.BlobID))
-			}
-			d.store.DeleteUpload(u.ID)
-			// Staged bytes are keyed by session, not by space: deleting the
-			// session entry alone orphans them until the stream MaxAge.
-			if err := d.uploadCache.Drop(u.ID); err != nil {
-				d.log.Warn().Err(err).Str("session_id", u.ID).Msg("kvfs: space teardown failed to drop staged upload bytes")
-			}
-		}
-	}
-	return nil
 }
 
 // spaceToCS3 converts a SpaceEntry + root node to a CS3 StorageSpace.

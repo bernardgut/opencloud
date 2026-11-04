@@ -16,7 +16,6 @@
 package kvfs
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -47,9 +46,11 @@ type MetadataStore interface {
 	DeleteSpace(spaceID string) error
 	ListSpaces(filter func(*SpaceEntry) bool) ([]*SpaceEntry, error)
 	PutTrash(t *TrashEntry) error
-	GetTrash(spaceID, key string) (*TrashEntry, error)
-	DeleteTrash(spaceID, key string) error
+	GetTrash(spaceID, key string) (*TrashEntry, uint64, error)
+	DeleteTrash(spaceID, key string, expectedRev uint64) error
+	ClaimTrash(spaceID, key string) (*TrashEntry, error)
 	ListTrash(spaceID string) ([]*TrashEntry, error)
+	SpaceRefSeqs(spaceID string) (RefSeqs, error)
 	PutVersion(v *VersionEntry) error
 	ListVersions(spaceID, nodeID string) ([]*VersionEntry, error)
 	ListVersionsBySpace(spaceID string) ([]*VersionEntry, error)
@@ -58,13 +59,9 @@ type MetadataStore interface {
 	PutUpload(u *UploadSession) error
 	GetUpload(uploadID string) (*UploadSession, error)
 	DeleteUpload(uploadID string) error
-	ListUploadsBySpace(spaceID string) ([]*UploadSession, error)
-	ListAllNodes() ([]*NodeEntry, error)
-	ListAllVersions() ([]*VersionEntry, error)
-	ListAllUploads() ([]*UploadSession, error)
+	ListUploadsBySpace(spaceID string) ([]*UploadSession, int, error)
 	ListAllUploadEntries() ([]*UploadEntry, error)
 	PurgeDeletedUploads() error
-	ListAllTrash() ([]*TrashEntry, error)
 	TryAcquireLock(key string, holder string, ttl time.Duration) (bool, error)
 	RenewLock(key string, holder string, ttl time.Duration) (bool, error)
 	ReleaseLock(key string, holder string) error
@@ -77,21 +74,21 @@ type KVStore struct {
 	conn *nats.Conn
 	js   nats.JetStreamContext // shared with upload-cache backends (see JetStream())
 
-	nodes    nats.KeyValue // bucket: "{prefix}-nodes"    — NodeEntry per node
-	children nats.KeyValue // bucket: "{prefix}-children" — child map per parent
-	spaces   nats.KeyValue // bucket: "{prefix}-spaces"   — SpaceEntry per space
-	trash    nats.KeyValue // bucket: "{prefix}-trash"    — TrashEntry per trashed item
-	uploads  nats.KeyValue // bucket: "{prefix}-uploads"  — UploadSession per upload
-	versions nats.KeyValue // bucket: "{prefix}-versions" — VersionEntry per version
-	locks    nats.KeyValue // bucket: "{prefix}-locks"    — distributed locks
+	nodes    nats.KeyValue // bucket: "{prefix}-nodes"    - NodeEntry per node
+	children nats.KeyValue // bucket: "{prefix}-children" - child map per parent
+	spaces   nats.KeyValue // bucket: "{prefix}-spaces"   - SpaceEntry per space
+	trash    nats.KeyValue // bucket: "{prefix}-trash"    - TrashEntry per trashed item
+	uploads  nats.KeyValue // bucket: "{prefix}-uploads"  - UploadSession per upload
+	versions nats.KeyValue // bucket: "{prefix}-versions" - VersionEntry per version
+	locks    nats.KeyValue // bucket: "{prefix}-locks"    - distributed locks
 
-	// maxCASRetries bounds the create-conflict merge-retry loop in
-	// PutChildren so every CAS path in the driver honours the same
-	// configured retry budget. Resolved from Options at construction.
-	maxCASRetries int
 	// authReadTimeout bounds the single authoritative leader read; the shared
 	// JetStream context's 30 s MaxWait governs every other KV call.
 	authReadTimeout time.Duration
+	// listingTimeout bounds a whole listing drain; nats.go's own timer only
+	// bounds inter-message gaps, so without this a trickling watcher could
+	// pin a listing indefinitely.
+	listingTimeout time.Duration
 }
 
 // NewKVStore connects to NATS JetStream and initializes KV buckets.
@@ -130,8 +127,8 @@ func NewKVStore(opts *Options, log *zerolog.Logger) (*KVStore, error) {
 	store := &KVStore{
 		conn:            nc,
 		js:              js,
-		maxCASRetries:   resolveMaxCASRetries(opts),
 		authReadTimeout: resolveAuthoritativeReadTimeout(opts),
+		listingTimeout:  resolveListingTimeout(opts),
 	}
 
 	// Create or bind to KV buckets. The children bucket may be created with a
@@ -166,13 +163,18 @@ func NewKVStore(opts *Options, log *zerolog.Logger) (*KVStore, error) {
 			}
 		} else {
 			if opts.NATSReplicas > 1 {
-				ensureReplicas(js, kv, opts.NATSReplicas)
+				ensureBucketReplicas(js, kv, name, opts.NATSReplicas, log)
 			}
 			if name == childrenBucket && opts.ChildrenMaxValueSize > 0 {
 				ensureChildrenValueSize(js, kv, name, opts.ChildrenMaxValueSize, log)
 			}
 		}
 		*target = kv
+		// Listing and replica counters exist at zero from the first scrape, so
+		// a dashboard distinguishes "never happened" from "not exported".
+		ListingEntriesAfterMarker.WithLabelValues(name)
+		ListingFollowerBehind.WithLabelValues(name)
+		EnsureReplicasFailures.WithLabelValues(name)
 	}
 
 	return store, nil
@@ -188,126 +190,9 @@ func (s *KVStore) Close() {
 // JetStream returns the underlying JetStream context. Shared with upload-cache
 // backends (natsStreamUploadCache) so we don't open a second connection to the
 // same NATS cluster from the same process. Callers must NOT close the returned
-// context — its lifetime is bound to KVStore.Close().
+// context - its lifetime is bound to KVStore.Close().
 func (s *KVStore) JetStream() nats.JetStreamContext {
 	return s.js
-}
-
-type kvLockEntry struct {
-	Holder    string `json:"holder"`
-	ExpiresAt int64  `json:"expires_at"`
-}
-
-func (s *KVStore) TryAcquireLock(key string, holder string, ttl time.Duration) (bool, error) {
-	now := time.Now()
-	entry := kvLockEntry{
-		Holder:    holder,
-		ExpiresAt: now.Add(ttl).UnixNano(),
-	}
-	data, _ := json.Marshal(entry)
-
-	_, err := s.locks.Create(key, data)
-	if err == nil {
-		return true, nil
-	}
-
-	kve, err := s.locks.Get(key)
-	if err != nil {
-		// Benign race: the previous holder released the lock between our Create
-		// and this Get (or the bucket was freshly created). A missing key means
-		// the lock is free, so retry Create once; if that loses to another
-		// contender, report "not acquired" with a nil error so the caller's GC
-		// cycle skips cleanly instead of logging a spurious "failed to acquire".
-		if err == nats.ErrKeyNotFound {
-			if _, cerr := s.locks.Create(key, data); cerr == nil {
-				return true, nil
-			}
-			return false, nil
-		}
-		return false, err
-	}
-
-	var existing kvLockEntry
-	if err := json.Unmarshal(kve.Value(), &existing); err != nil {
-		_, err = s.locks.Update(key, data, kve.Revision())
-		return err == nil, nil
-	}
-
-	if now.UnixNano() <= existing.ExpiresAt {
-		return false, nil
-	}
-
-	_, err = s.locks.Update(key, data, kve.Revision())
-	if err != nil {
-		return false, nil
-	}
-	return true, nil
-}
-
-// RenewLock extends the lease on a lock this holder already owns. It is the
-// heartbeat half of the GC sweep lease (see gc.go): TryAcquireLock takes a
-// SHORT lease and a live holder keeps pushing the expiry forward with RenewLock,
-// so a holder that dies mid-sweep lets the lease lapse in seconds-to-minutes
-// instead of the full TTL — and a successor can acquire without any external
-// lock clearing.
-//
-// Return contract, mirroring the CAS steal in TryAcquireLock so the two
-// serialise to a single winner per revision:
-//   - (true, nil)  → renewed; we still hold the lease.
-//   - (false, nil) → we no longer hold it: the key is gone, a different holder
-//     owns it, or our CAS lost to a concurrent steal (wrong last sequence). The
-//     caller MUST stop acting under the lease (fence).
-//   - (false, err) → a transient store error; ownership is momentarily unknown.
-//     The caller treats sustained transient failure as doubt and fences on a
-//     timer (it cannot prove it still holds the lease).
-//
-// It always Get-then-CAS on the freshly-read revision and never blind-Puts: an
-// unconditional write would clobber a successor that legitimately stole an
-// expired lease.
-func (s *KVStore) RenewLock(key string, holder string, ttl time.Duration) (bool, error) {
-	kve, err := s.locks.Get(key)
-	if err != nil {
-		if err == nats.ErrKeyNotFound {
-			return false, nil // lock gone — we no longer hold it
-		}
-		return false, err
-	}
-
-	var existing kvLockEntry
-	if err := json.Unmarshal(kve.Value(), &existing); err == nil {
-		if existing.Holder != holder {
-			return false, nil // stolen by another holder
-		}
-	}
-
-	entry := kvLockEntry{
-		Holder:    holder,
-		ExpiresAt: time.Now().Add(ttl).UnixNano(),
-	}
-	data, _ := json.Marshal(entry)
-	if _, err := s.locks.Update(key, data, kve.Revision()); err != nil {
-		if err == nats.ErrKeyExists || isWrongLastSequence(err) {
-			return false, nil // a concurrent steal bumped the revision — lease lost
-		}
-		return false, err // transient — ownership unknown, let the caller fence on doubt
-	}
-	return true, nil
-}
-
-func (s *KVStore) ReleaseLock(key string, holder string) error {
-	kve, err := s.locks.Get(key)
-	if err != nil {
-		return nil
-	}
-
-	var existing kvLockEntry
-	if err := json.Unmarshal(kve.Value(), &existing); err == nil {
-		if existing.Holder != holder {
-			return nil
-		}
-	}
-
-	return s.locks.Delete(key)
 }
 
 // streamUpdater is the subset of nats.JetStreamContext needed by ensureReplicas.
@@ -328,7 +213,7 @@ type kvStatusProvider interface {
 // helm upgrade has no effect because the bucket already exists and the
 // Create path is skipped.
 //
-// Idempotent — no-op when the live value is already ≥ desired.
+// Idempotent - no-op when the live value is already ≥ desired.
 func ensureMaxValueSize(js streamUpdater, kv kvStatusProvider, desired int32) error {
 	if desired <= 0 {
 		return nil
@@ -357,7 +242,7 @@ func ensureMaxValueSize(js streamUpdater, kv kvStatusProvider, desired int32) er
 // an already-existing bucket, downgrading a rejection to a structured
 // warning: NATS refuses MaxMsgSize > server max_payload, and the only fix
 // is at the NATS server level (max_payload in nats.conf). Surfacing the
-// rejection matters — silent failure would leave operators thinking the
+// rejection matters - silent failure would leave operators thinking the
 // env var took effect when it didn't.
 func ensureChildrenValueSize(js streamUpdater, kv kvStatusProvider, name string, desired int32, log *zerolog.Logger) {
 	if err := ensureMaxValueSize(js, kv, desired); err != nil {
@@ -365,6 +250,17 @@ func ensureChildrenValueSize(js streamUpdater, kv kvStatusProvider, name string,
 			Int32("children_max_value_size", desired).
 			Str("hint", "NATS server max_payload may be lower than requested; bump it in nats.conf (current default 1 MiB)").
 			Msg("kvfs: ensureMaxValueSize failed")
+	}
+}
+
+// ensureBucketReplicas applies the configured replica count to an existing
+// bucket; a failure is warned and counted per bucket (the driver still
+// starts, so the counter is the only durable sign of a bucket left below
+// nats_replicas), a success logs nothing.
+func ensureBucketReplicas(js streamUpdater, kv kvStatusProvider, name string, desired int, log *zerolog.Logger) {
+	if err := ensureReplicas(js, kv, desired); err != nil {
+		log.Warn().Err(err).Str("bucket", name).Int("nats_replicas", desired).Msg("kvfs: ensureReplicas failed")
+		EnsureReplicasFailures.WithLabelValues(name).Inc()
 	}
 }
 
@@ -490,7 +386,7 @@ func (s *KVStore) DeleteNode(spaceID, nodeID string) error {
 
 // ListNodesBySpace lists all nodes belonging to a space.
 func (s *KVStore) ListNodesBySpace(spaceID string) ([]*NodeEntry, error) {
-	return listByPrefix[NodeEntry](s.nodes, "nodes", spaceID+".")
+	return listByPrefix[NodeEntry](s.nodes, s.nodes.Bucket(), spaceID+".", s.listingProofFor(s.nodes, spaceID+"."))
 }
 
 const kvBatchConcurrency = 50
@@ -568,9 +464,10 @@ func (s *KVStore) GetChildren(spaceID, parentID string) (ChildMap, uint64, error
 }
 
 // PutChildren updates the children list for a parent using CAS.
-// If expectedRev is 0, the entry must not exist (create).
-// When a Create conflict occurs (another pod created children concurrently),
-// we merge the new children into the existing map and retry with CAS.
+// If expectedRev is 0, the entry must not exist (create). A create conflict
+// surfaces as ErrCASConflict for the caller's CAS loop to re-read and
+// adjudicate - never a server-side merge, which could silently replace a
+// child the caller's (possibly lagging) view never saw.
 func (s *KVStore) PutChildren(spaceID, parentID string, children ChildMap, expectedRev uint64) error {
 	data, err := msgpack.Marshal(children)
 	if err != nil {
@@ -583,49 +480,13 @@ func (s *KVStore) PutChildren(spaceID, parentID string, children ChildMap, expec
 	if expectedRev == 0 {
 		_, err = s.children.Create(key, data)
 		KVOperationDuration.WithLabelValues("children", "create").Observe(time.Since(start).Seconds())
-		if err == nats.ErrKeyExists {
-			CASConflicts.WithLabelValues("children").Inc()
-			for retry := 0; retry < s.maxCASRetries; retry++ {
-				CASRetries.WithLabelValues("children").Inc()
-				entry, rerr := s.children.Get(key)
-				if rerr != nil {
-					return errors.Wrap(rerr, "kvfs: failed to re-fetch children after create conflict")
-				}
-
-				var existing ChildMap
-				if uerr := msgpack.Unmarshal(entry.Value(), &existing); uerr != nil {
-					existing = ChildMap{}
-				}
-				for k, v := range children {
-					existing[k] = v
-				}
-
-				merged, merr := msgpack.Marshal(existing)
-				if merr != nil {
-					return errors.Wrap(merr, "kvfs: failed to marshal merged children")
-				}
-
-				retryStart := time.Now()
-				_, err = s.children.Update(key, merged, entry.Revision())
-				KVOperationDuration.WithLabelValues("children", "update").Observe(time.Since(retryStart).Seconds())
-				if err == nil {
-					return nil
-				}
-				if err == nats.ErrKeyExists || isWrongLastSequence(err) {
-					CASConflicts.WithLabelValues("children").Inc()
-					casBackoff(retry)
-					continue
-				}
-				break
-			}
-		}
 	} else {
 		_, err = s.children.Update(key, data, expectedRev)
 		KVOperationDuration.WithLabelValues("children", "update").Observe(time.Since(start).Seconds())
 	}
 
 	if err != nil {
-		if err == nats.ErrKeyExists || isWrongLastSequence(err) {
+		if errors.Is(err, nats.ErrKeyExists) || isWrongLastSequence(err) {
 			CASConflicts.WithLabelValues("children").Inc()
 			return ErrCASConflict
 		}
@@ -716,7 +577,7 @@ func (s *KVStore) DeleteSpace(spaceID string) error {
 
 // ListSpaces iterates all spaces and returns those matching the filter.
 func (s *KVStore) ListSpaces(filter func(*SpaceEntry) bool) ([]*SpaceEntry, error) {
-	all, err := listAll[SpaceEntry](s.spaces, "spaces")
+	all, err := listAll[SpaceEntry](s.spaces, s.spaces.Bucket(), s.listingProofFor(s.spaces, ""))
 	if err != nil {
 		return nil, err
 	}
@@ -751,38 +612,81 @@ func (s *KVStore) PutTrash(t *TrashEntry) error {
 	return errors.Wrap(err, "kvfs: failed to put trash entry")
 }
 
-// GetTrash retrieves a trash entry.
-func (s *KVStore) GetTrash(spaceID, key string) (*TrashEntry, error) {
+// GetTrash retrieves a trash entry and the KV revision it was read at.
+func (s *KVStore) GetTrash(spaceID, key string) (*TrashEntry, uint64, error) {
 	start := time.Now()
 	entry, err := s.trash.Get(trashKey(spaceID, key))
 	KVOperationDuration.WithLabelValues("trash", "get").Observe(time.Since(start).Seconds())
 	if err != nil {
 		if err == nats.ErrKeyNotFound {
-			return nil, ErrNotFound
+			return nil, 0, ErrNotFound
 		}
-		return nil, errors.Wrap(err, "kvfs: failed to get trash entry")
+		return nil, 0, errors.Wrap(err, "kvfs: failed to get trash entry")
 	}
 	var t TrashEntry
 	if err := msgpack.Unmarshal(entry.Value(), &t); err != nil {
-		return nil, errors.Wrap(err, "kvfs: failed to unmarshal trash entry")
+		return nil, 0, errors.Wrap(err, "kvfs: failed to unmarshal trash entry")
+	}
+	return &t, entry.Revision(), nil
+}
+
+// DeleteTrash removes a trash entry. expectedRev 0 deletes unconditionally;
+// otherwise the delete lands only while the entry is still at that revision
+// and a lost race returns ErrCASConflict. A missing key never fails: the KV
+// delete is a tombstone write, so a conditioned delete of a gone entry is a
+// conflict too.
+func (s *KVStore) DeleteTrash(spaceID, key string, expectedRev uint64) error {
+	var opts []nats.DeleteOpt
+	if expectedRev > 0 {
+		opts = append(opts, nats.LastRevision(expectedRev))
+	}
+	start := time.Now()
+	err := s.trash.Delete(trashKey(spaceID, key), opts...)
+	KVOperationDuration.WithLabelValues("trash", "delete").Observe(time.Since(start).Seconds())
+	if err != nil {
+		if isWrongLastSequence(err) {
+			CASConflicts.WithLabelValues("trash").Inc()
+			return ErrCASConflict
+		}
+		return errors.Wrap(err, "kvfs: failed to delete trash entry")
+	}
+	return nil
+}
+
+// ClaimTrash removes a trash entry at the exact revision just read, in one
+// attempt: this claim and a restore's revision-conditioned DeleteTrash cannot
+// both win. Gone returns ErrNotFound, raced returns ErrCASConflict; the
+// caller destroys content only on a nil return.
+func (s *KVStore) ClaimTrash(spaceID, key string) (*TrashEntry, error) {
+	start := time.Now()
+	entry, err := s.trash.Get(trashKey(spaceID, key))
+	if err != nil {
+		KVOperationDuration.WithLabelValues("trash", "claim").Observe(time.Since(start).Seconds())
+		if err == nats.ErrKeyNotFound {
+			return nil, ErrNotFound
+		}
+		return nil, errors.Wrap(err, "kvfs: failed to read trash entry for claim")
+	}
+	var t TrashEntry
+	if uerr := msgpack.Unmarshal(entry.Value(), &t); uerr != nil {
+		KVOperationDuration.WithLabelValues("trash", "claim").Observe(time.Since(start).Seconds())
+		return nil, errors.Wrap(uerr, "kvfs: failed to unmarshal trash entry for claim")
+	}
+	err = s.trash.Delete(trashKey(spaceID, key), nats.LastRevision(entry.Revision()))
+	KVOperationDuration.WithLabelValues("trash", "claim").Observe(time.Since(start).Seconds())
+	if err != nil {
+		if isWrongLastSequence(err) {
+			CASConflicts.WithLabelValues("trash").Inc()
+			return nil, ErrCASConflict
+		}
+		return nil, errors.Wrap(err, "kvfs: failed to claim trash entry")
 	}
 	return &t, nil
 }
 
-// DeleteTrash removes a trash entry.
-func (s *KVStore) DeleteTrash(spaceID, key string) error {
-	start := time.Now()
-	err := s.trash.Delete(trashKey(spaceID, key))
-	KVOperationDuration.WithLabelValues("trash", "delete").Observe(time.Since(start).Seconds())
-	if err == nats.ErrKeyNotFound {
-		return ErrNotFound
-	}
-	return err
-}
-
 // ListTrash lists all trash entries for a space.
 func (s *KVStore) ListTrash(spaceID string) ([]*TrashEntry, error) {
-	return listByPrefix[TrashEntry](s.trash, "trash", spaceID+".")
+	return listByPrefix[TrashEntry](s.trash, s.trash.Bucket(), spaceID+".", s.listingProofFor(s.trash, spaceID+"."))
 }
 
 // --- Version operations ---
@@ -806,7 +710,7 @@ func (s *KVStore) PutVersion(v *VersionEntry) error {
 
 // ListVersions lists all versions for a node.
 func (s *KVStore) ListVersions(spaceID, nodeID string) ([]*VersionEntry, error) {
-	return listByPrefix[VersionEntry](s.versions, "versions", spaceID+"."+nodeID+".")
+	return listByPrefix[VersionEntry](s.versions, s.versions.Bucket(), spaceID+"."+nodeID+".", s.listingProofFor(s.versions, spaceID+"."+nodeID+"."))
 }
 
 // GetVersion retrieves a specific version for a node.
@@ -840,7 +744,7 @@ func (s *KVStore) DeleteVersion(spaceID, nodeID, key string) error {
 
 // ListVersionsBySpace lists all versions belonging to a space.
 func (s *KVStore) ListVersionsBySpace(spaceID string) ([]*VersionEntry, error) {
-	return listByPrefix[VersionEntry](s.versions, "versions", spaceID+".")
+	return listByPrefix[VersionEntry](s.versions, s.versions.Bucket(), spaceID+".", s.listingProofFor(s.versions, spaceID+"."))
 }
 
 // --- Upload operations ---
@@ -900,44 +804,39 @@ func (s *KVStore) DeleteUpload(uploadID string) error {
 	return nil
 }
 
-// ListUploadsBySpace returns all upload sessions belonging to a space.
-// Upload keys are plain UUIDs (not spaceID-prefixed), so this does a
-// full scan with in-memory filter. Upload sessions are transient and
-// few, so this is acceptable.
-func (s *KVStore) ListUploadsBySpace(spaceID string) ([]*UploadSession, error) {
-	all, err := listAll[UploadSession](s.uploads, "uploads")
+// ListUploadsBySpace returns the upload sessions of a space and the number
+// of bucket entries it could not decode. Upload keys are bare session ids,
+// so attribution needs every entry decoded; an entry that does not decode
+// is counted and skipped rather than failing the listing, so one foreign
+// corrupt session cannot block every space teardown and ghost reap. The
+// corrupt reaper and the ghost-prefix sweep cover such entries.
+func (s *KVStore) ListUploadsBySpace(spaceID string) ([]*UploadSession, int, error) {
+	entries, err := s.ListAllUploadEntries()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var result []*UploadSession
-	for _, u := range all {
-		if u.SpaceID == spaceID {
-			result = append(result, u)
+	undecodable := 0
+	for _, e := range entries {
+		if e.Session == nil {
+			undecodable++
+			continue
+		}
+		if e.Session.SpaceID == spaceID {
+			result = append(result, e.Session)
 		}
 	}
-	return result, nil
+	if undecodable > 0 {
+		UploadsUndecodableSkipped.WithLabelValues(s.uploads.Bucket()).Add(float64(undecodable))
+	}
+	return result, undecodable, nil
 }
 
 // --- Bulk listing operations (used by GC) ---
 
-// ListAllNodes returns all nodes across all spaces.
-func (s *KVStore) ListAllNodes() ([]*NodeEntry, error) {
-	return listAll[NodeEntry](s.nodes, "nodes")
-}
-
-// ListAllVersions returns all version entries across all spaces.
-func (s *KVStore) ListAllVersions() ([]*VersionEntry, error) {
-	return listAll[VersionEntry](s.versions, "versions")
-}
-
-// ListAllUploads returns all in-progress upload sessions.
-func (s *KVStore) ListAllUploads() ([]*UploadSession, error) {
-	return listAll[UploadSession](s.uploads, "uploads")
-}
-
 // UploadEntry is one live uploads-bucket entry as stored, with the
 // server-side creation timestamp of its current revision. Session is nil
-// when the stored bytes do not unmarshal — such entries are invisible to
+// when the stored bytes do not unmarshal - such entries are invisible to
 // typed listings but still occupy the bucket, so GC needs to see them.
 type UploadEntry struct {
 	Key     string
@@ -947,9 +846,9 @@ type UploadEntry struct {
 
 // ListAllUploadEntries walks the uploads bucket once and returns every
 // live entry with raw metadata. Used by GC so its reap policy can see
-// entry age and corruption, both of which ListAllUploads hides.
+// entry age and corruption, both of which the typed listings hide.
 func (s *KVStore) ListAllUploadEntries() ([]*UploadEntry, error) {
-	watcher, err := s.uploads.WatchAll(nats.IgnoreDeletes())
+	watcher, err := s.uploads.WatchAll()
 	if err != nil {
 		if err == nats.ErrNoKeysFound {
 			return nil, nil
@@ -958,29 +857,42 @@ func (s *KVStore) ListAllUploadEntries() ([]*UploadEntry, error) {
 	}
 	defer watcher.Stop()
 
+	bucket := s.uploads.Bucket()
 	var result []*UploadEntry
-	sawMarker := false
-	for entry := range watcher.Updates() {
-		if entry == nil {
-			sawMarker = true
-			break
+	index := make(map[string]int)
+	err = consumeListing(watcher, bucket, s.listingProofFor(s.uploads, ""), func(entry nats.KeyValueEntry) error {
+		key := entry.Key()
+		if op := entry.Operation(); op == nats.KeyValueDelete || op == nats.KeyValuePurge {
+			if i, ok := index[key]; ok {
+				result[i] = nil
+			}
+			return nil
 		}
 		// Unmarshal tolerance is this listing's contract: a corrupt session
 		// surfaces as Session == nil for the age-gated reap.
-		e := &UploadEntry{Key: entry.Key(), Created: entry.Created()}
+		e := &UploadEntry{Key: key, Created: entry.Created()}
 		var u UploadSession
-		if err := msgpack.Unmarshal(entry.Value(), &u); err == nil {
+		if uerr := msgpack.Unmarshal(entry.Value(), &u); uerr == nil {
 			e.Session = &u
 		}
+		if i, ok := index[key]; ok {
+			result[i] = e
+			return nil
+		}
+		index[key] = len(result)
 		result = append(result, e)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if err := watcherError(watcher); err != nil {
-		return nil, errors.Wrap(err, "kvfs: uploads listing ended on a watcher error")
+	out := result[:0]
+	for _, e := range result {
+		if e != nil {
+			out = append(out, e)
+		}
 	}
-	if !sawMarker {
-		return nil, errors.New("kvfs: uploads listing ended before the initial-values marker")
-	}
-	return result, nil
+	return out, nil
 }
 
 // PurgeDeletedUploads compacts accumulated delete markers (tombstones) in
@@ -996,11 +908,6 @@ func (s *KVStore) PurgeDeletedUploads() error {
 	return errors.Wrap(err, "kvfs: failed to purge upload tombstones")
 }
 
-// ListAllTrash returns all trash entries across all spaces.
-func (s *KVStore) ListAllTrash() ([]*TrashEntry, error) {
-	return listAll[TrashEntry](s.trash, "trash")
-}
-
 // --- Error types ---
 
 var (
@@ -1011,5 +918,5 @@ var (
 	// ErrNotFound is a generic not-found error.
 	ErrNotFound = fmt.Errorf("kvfs: not found")
 	// ErrCASConflict indicates a Compare-And-Swap conflict (concurrent modification).
-	ErrCASConflict = fmt.Errorf("kvfs: CAS conflict — concurrent modification detected")
+	ErrCASConflict = fmt.Errorf("kvfs: CAS conflict - concurrent modification detected")
 )

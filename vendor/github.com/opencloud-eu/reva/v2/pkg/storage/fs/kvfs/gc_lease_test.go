@@ -135,7 +135,7 @@ func lockExpiry(store *mockMetadataStore, key string) int64 {
 
 // TestGCSweepLease_HeartbeatFencesOnLostLease proves the heartbeat cancels the
 // sweep the moment RenewLock reports the lease definitively lost (stolen). This
-// is the load-bearing guard against two live sweepers: bite check — without the
+// is the load-bearing guard against two live sweepers: bite check - without the
 // "lost -> cancel" branch the context is never cancelled and the test fails.
 func TestGCSweepLease_HeartbeatFencesOnLostLease(t *testing.T) {
 	store := newMockMetadataStore()
@@ -154,7 +154,7 @@ func TestGCSweepLease_HeartbeatFencesOnLostLease(t *testing.T) {
 
 	select {
 	case <-ctx.Done():
-		// fenced — correct
+		// fenced - correct
 	case <-time.After(2 * time.Second):
 		t.Fatal("heartbeat did not fence the sweep after the lease was lost")
 	}
@@ -275,7 +275,7 @@ func TestGCSweepLease_FenceStopsDestructiveSweep(t *testing.T) {
 	gc := testGC(store, blob, false)
 	gc.opts.GCMinAge = "0s"
 
-	// One large space so the INNER blob-delete loop is the sole gate — the test
+	// One large space so the INNER blob-delete loop is the sole gate - the test
 	// bites the per-item fence, not just the outer per-space boundary.
 	total := seedOrphanSpaces(store, blob, 1, 60)
 
@@ -326,7 +326,7 @@ func TestGCSweepLease_NoConcurrentDestructiveSweepers(t *testing.T) {
 	p2.opts.GCMinAge = "0s"
 
 	// p1 loses its lease on the first renewal: it fences early, releasing the
-	// lock so p2 (retrying) picks up and finishes the sweep — a clean handoff.
+	// lock so p2 (retrying) picks up and finishes the sweep - a clean handoff.
 	store.failRenewFor("p1")
 
 	var wg sync.WaitGroup

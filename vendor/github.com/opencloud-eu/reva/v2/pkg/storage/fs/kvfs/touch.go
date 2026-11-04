@@ -86,7 +86,7 @@ func (d *kvfsDriver) createEmptyFile(ctx context.Context, spaceID, parentID, nam
 		mtime = ns
 	}
 
-	// Detached commit context — PutNode + updateChildrenWithCAS + touch +
+	// Detached commit context - PutNode + updateChildrenWithCAS + touch +
 	// event must complete or revert. See [kvfsDriver.commitPhase].
 	commitCtx, cancel := d.commitPhase(ctx)
 	defer cancel()

@@ -207,12 +207,14 @@ type mockMetadataStore struct {
 	uploads           map[string]*UploadSession
 	versions          []*VersionEntry
 	trash             map[string]*TrashEntry
+	trashRevs         map[string]uint64
 	locks             map[string]*kvLockEntry
 	nextRev           uint64
 	putNodeErr        error
 	putChildrenErr    error
 	casFailsLeft      int
 	childCASFailsLeft int
+	refSeqs           RefSeqs
 
 	// Lease-renewal test hooks. renewLostFor makes RenewLock report the
 	// lease definitively lost for a holder (simulating a concurrent steal);
@@ -240,6 +242,7 @@ func newMockMetadataStore() *mockMetadataStore {
 		spaceRevs: make(map[string]uint64),
 		uploads:   make(map[string]*UploadSession),
 		trash:     make(map[string]*TrashEntry),
+		trashRevs: make(map[string]uint64),
 		locks:     make(map[string]*kvLockEntry),
 		nextRev:   1,
 
@@ -461,25 +464,60 @@ func (m *mockMetadataStore) PutTrash(t *TrashEntry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cp := *t
-	m.trash[t.SpaceID+"."+t.Key] = &cp
+	k := t.SpaceID + "." + t.Key
+	m.trash[k] = &cp
+	m.trashRevs[k] = m.allocRev()
 	return nil
 }
 
-func (m *mockMetadataStore) GetTrash(spaceID, key string) (*TrashEntry, error) {
+// GetTrash returns the entry with its revision; an entry a test seeded straight
+// into the map gets one on first read, so a conditioned delete has a revision to
+// match like on the real store.
+func (m *mockMetadataStore) GetTrash(spaceID, key string) (*TrashEntry, uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	t, ok := m.trash[spaceID+"."+key]
+	k := spaceID + "." + key
+	t, ok := m.trash[k]
+	if !ok {
+		return nil, 0, ErrNotFound
+	}
+	if m.trashRevs[k] == 0 {
+		m.trashRevs[k] = m.allocRev()
+	}
+	return t, m.trashRevs[k], nil
+}
+
+// DeleteTrash mirrors the real store: a conditioned delete of a moved or gone
+// entry is a conflict, an unconditioned one never fails.
+func (m *mockMetadataStore) DeleteTrash(spaceID, key string, expectedRev uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := spaceID + "." + key
+	if expectedRev != 0 && m.trashRevs[k] != expectedRev {
+		return ErrCASConflict
+	}
+	delete(m.trash, k)
+	delete(m.trashRevs, k)
+	return nil
+}
+
+func (m *mockMetadataStore) ClaimTrash(spaceID, key string) (*TrashEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := spaceID + "." + key
+	t, ok := m.trash[k]
 	if !ok {
 		return nil, ErrNotFound
 	}
+	delete(m.trash, k)
+	delete(m.trashRevs, k)
 	return t, nil
 }
 
-func (m *mockMetadataStore) DeleteTrash(spaceID, key string) error {
+func (m *mockMetadataStore) SpaceRefSeqs(spaceID string) (RefSeqs, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.trash, spaceID+"."+key)
-	return nil
+	return m.refSeqs, nil
 }
 
 func (m *mockMetadataStore) ListTrash(spaceID string) ([]*TrashEntry, error) {
@@ -625,17 +663,6 @@ func (m *mockMetadataStore) ListVersionsBySpace(spaceID string) ([]*VersionEntry
 	return result, nil
 }
 
-func (m *mockMetadataStore) ListAllUploads() ([]*UploadSession, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var result []*UploadSession
-	for _, u := range m.uploads {
-		cp := *u
-		result = append(result, &cp)
-	}
-	return result, nil
-}
-
 func (m *mockMetadataStore) ListAllUploadEntries() ([]*UploadEntry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -661,7 +688,7 @@ func (m *mockMetadataStore) PurgeDeletedUploads() error {
 	return nil
 }
 
-func (m *mockMetadataStore) ListUploadsBySpace(spaceID string) ([]*UploadSession, error) {
+func (m *mockMetadataStore) ListUploadsBySpace(spaceID string) ([]*UploadSession, int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var result []*UploadSession
@@ -671,18 +698,8 @@ func (m *mockMetadataStore) ListUploadsBySpace(spaceID string) ([]*UploadSession
 			result = append(result, &cp)
 		}
 	}
-	return result, nil
-}
-
-func (m *mockMetadataStore) ListAllTrash() ([]*TrashEntry, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var result []*TrashEntry
-	for _, t := range m.trash {
-		cp := *t
-		result = append(result, &cp)
-	}
-	return result, nil
+	// Corrupt entries are skipped and counted, as the real listing does.
+	return result, len(m.corruptUploads), nil
 }
 
 // injectCASFailures makes the next n PutNode calls return ErrCASConflict.
@@ -725,10 +742,10 @@ func (m *mockMetadataStore) RenewLock(key string, holder string, ttl time.Durati
 	}
 	existing, ok := m.locks[key]
 	if !ok {
-		return false, nil // lock gone — lost
+		return false, nil // lock gone - lost
 	}
 	if existing.Holder != holder || m.renewLostFor[holder] {
-		return false, nil // stolen / not ours — lost
+		return false, nil // stolen / not ours - lost
 	}
 	existing.ExpiresAt = time.Now().Add(ttl).UnixNano()
 	return true, nil
@@ -805,7 +822,7 @@ func testDriver(t testing.TB, store *mockMetadataStore, blob *mockBlobStore) *kv
 }
 
 // TestUploadSessionIdentityRoundTrip proves the stored identity survives the
-// msgpack round trip the real KV store performs — the mock store only
+// msgpack round trip the real KV store performs - the mock store only
 // shallow-copies sessions, so field loss there would go unseen.
 func TestUploadSessionIdentityRoundTrip(t *testing.T) {
 	in := &UploadSession{
@@ -970,7 +987,7 @@ func TestWriteChunk(t *testing.T) {
 
 // WriteChunk works regardless of S3MultipartID because the disk-staging
 // path writes to the cache, not to S3 multipart. (The old test asserted
-// an error when MultipartID was empty — that error path no longer exists.)
+// an error when MultipartID was empty - that error path no longer exists.)
 func TestWriteChunk_NoMultipartID(t *testing.T) {
 	store := newMockMetadataStore()
 	blob := newMockBlobStore()
@@ -1349,7 +1366,7 @@ func TestFinishUploadQuotaReturns507(t *testing.T) {
 
 	u := &kvfsUpload{session: session, driver: d}
 
-	// Stage some content (modern path — no S3MultipartID).
+	// Stage some content (modern path - no S3MultipartID).
 	data := []byte("this exceeds quota")
 	n, err := u.WriteChunk(ctx, 0, bytes.NewReader(data))
 	if err != nil {
@@ -1677,7 +1694,7 @@ func TestInitiateUploadReturnsBothProtocols(t *testing.T) {
 
 // InitiateUpload always returns BOTH simple and tus protocols because
 // session creation no longer depends on S3. The previous test asserted
-// "tus is omitted when InitMultipartUpload fails" — that contract is gone.
+// "tus is omitted when InitMultipartUpload fails" - that contract is gone.
 func TestInitiateUpload_AlwaysReturnsBothProtocols(t *testing.T) {
 	store := newMockMetadataStore()
 	blob := newMockBlobStore()
@@ -1862,7 +1879,7 @@ func TestTUSOverwriteEndToEnd(t *testing.T) {
 // The bug: on the LAST PATCH of an upload, the client/gateway could
 // cancel the request context AFTER blob.Upload landed bytes in S3 but
 // BEFORE commitNode created the file node in NATS. The old unconditional
-// cleanup defer then wiped the session row, orphaning the blob — the
+// cleanup defer then wiped the session row, orphaning the blob - the
 // file was permanently invisible.
 //
 // The fix: (1) run the commit phase on context.WithoutCancel so request
@@ -1872,8 +1889,8 @@ func TestTUSOverwriteEndToEnd(t *testing.T) {
 // both idempotent).
 
 // TestFinishUploadCommitFailurePreservesSession exercises the load-bearing
-// half of the fix: when commitNode fails (synthesised here via an
-// if-match etag mismatch), the session row MUST remain in the store and
+// half of the fix: when commitNode fails on a retryable error (synthesised
+// here via a store failure), the session row MUST remain in the store and
 // UploadInFlight MUST NOT be decremented, so a retry can re-commit.
 func TestFinishUploadCommitFailurePreservesSession(t *testing.T) {
 	store := newMockMetadataStore()
@@ -1884,7 +1901,7 @@ func TestFinishUploadCommitFailurePreservesSession(t *testing.T) {
 	setupSpaceWithFile(store, "space-1", "parent-1", "existing-node", "test.txt")
 
 	session := makeSession("space-1", "parent-1", "test.txt")
-	session.IfMatchEtag = "wrong-etag" // forces commitNode to return errtypes.Aborted
+	store.putNodeErr = errors.New("kv store unavailable") // a retryable commit failure, unlike a refusal
 	session.Offset = 1024
 	session.Parts = []PartInfo{{PartNumber: 1, ETag: "etag1", Size: 1024}}
 	store.uploads[session.ID] = session
@@ -1898,9 +1915,9 @@ func TestFinishUploadCommitFailurePreservesSession(t *testing.T) {
 		t.Fatal("FinishUpload should fail on if-match etag mismatch")
 	}
 
-	// Session row must survive — this is the regression we are guarding.
+	// Session row must survive - this is the regression we are guarding.
 	if _, err := store.GetUpload(session.ID); err == ErrNotFound {
-		t.Error("upload session was deleted on commit failure — conditional-cleanup contract broken")
+		t.Error("upload session was deleted on commit failure - conditional-cleanup contract broken")
 	}
 
 	// Blob was rolled back so the next retry uploads cleanly.
@@ -1952,12 +1969,12 @@ func TestFinishUploadInjectedCommitFailurePreservesSession(t *testing.T) {
 
 	// Blob was uploaded (injection fires AFTER blob.Upload).
 	if len(blob.blobs) == 0 {
-		t.Error("blob.Upload was never called — injection should fire after blob upload")
+		t.Error("blob.Upload was never called - injection should fire after blob upload")
 	}
 
 	// Session row must survive (conditional-cleanup contract).
 	if _, err := store.GetUpload(session.ID); err == ErrNotFound {
-		t.Error("session was deleted on injected failure — conditional-cleanup contract broken")
+		t.Error("session was deleted on injected failure - conditional-cleanup contract broken")
 	}
 
 	// Gauge must not be decremented.
@@ -1965,7 +1982,7 @@ func TestFinishUploadInjectedCommitFailurePreservesSession(t *testing.T) {
 		t.Errorf("UploadInFlight: got %v, want %v", got, beforeInFlight+1)
 	}
 
-	// Clear the knob and retry — should commit successfully.
+	// Clear the knob and retry - should commit successfully.
 	d.commitFailHook = nil
 	if _, err := d.uploadCache.Append(session.ID, 0, bytes.NewReader([]byte("hello"))); err != nil {
 		t.Fatalf("re-stage uploadCache.Append: %v", err)
@@ -1986,7 +2003,7 @@ func TestFinishUploadInjectedCommitFailurePreservesSession(t *testing.T) {
 
 // TestFinishUploadDetachedCtxSurvivesCancellation: a request ctx that is
 // already canceled at FinishUpload entry must NOT prevent the commit from
-// completing — the canceled ctx came from the data-gateway forwarder
+// completing - the canceled ctx came from the data-gateway forwarder
 // (which times out independently of the upload).
 func TestFinishUploadDetachedCtxSurvivesCancellation(t *testing.T) {
 	store := newMockMetadataStore()
@@ -2024,11 +2041,11 @@ func TestFinishUploadDetachedCtxSurvivesCancellation(t *testing.T) {
 	// File node created.
 	children, _, _ := store.GetChildren("space-1", "parent-1")
 	if _, exists := children["newfile.txt"]; !exists {
-		t.Error("file node not created — commit was interrupted by request ctx cancellation")
+		t.Error("file node not created - commit was interrupted by request ctx cancellation")
 	}
 	// Blob landed in S3.
 	if len(blob.blobs) == 0 {
-		t.Error("no blob in S3 — blob.Upload was interrupted by request ctx cancellation")
+		t.Error("no blob in S3 - blob.Upload was interrupted by request ctx cancellation")
 	}
 }
 
@@ -2036,11 +2053,11 @@ func TestFinishUploadDetachedCtxSurvivesCancellation(t *testing.T) {
 // when a first FinishUpload commits successfully but its caller (tusd)
 // or the client triggers a second FinishUpload on the same session (the
 // typical "retry on apparent failure" path), the second call must NOT
-// corrupt state — it should either no-op or re-commit cleanly.
+// corrupt state - it should either no-op or re-commit cleanly.
 //
 // In practice, the second call's session lookup uses the SAME id but
 // after the first cleanup ran, the session row is gone from the store.
-// tusd's GetUpload would return ErrNotFound — meaning the second
+// tusd's GetUpload would return ErrNotFound - meaning the second
 // FinishUpload never happens. This test exercises the more interesting
 // case: a commit-failure-then-retry sequence, validating that the retry
 // commits cleanly when fault is cleared (already exercised by
@@ -2082,7 +2099,7 @@ func TestFinishUploadIdempotentReCommit(t *testing.T) {
 	}
 
 	// Capture the node ID + ETag so we can compare after the second
-	// commit — re-committing should leave the node intact or update
+	// commit - re-committing should leave the node intact or update
 	// idempotently, not duplicate.
 	children1, _, _ := store.GetChildren("space-1", "parent-1")
 	nodeID1, exists := children1["twice.txt"]
@@ -2108,7 +2125,7 @@ func TestFinishUploadIdempotentReCommit(t *testing.T) {
 		t.Fatalf("second FinishUpload (retry): %v", err)
 	}
 
-	// Children map must still have exactly one entry under that name —
+	// Children map must still have exactly one entry under that name -
 	// the existing-node CAS branch updates in place, no duplicate.
 	children2, _, _ := store.GetChildren("space-1", "parent-1")
 	if got := len(children2); got != 1 {
@@ -2126,7 +2143,7 @@ func TestFinishUploadIdempotentReCommit(t *testing.T) {
 	if node2.Size != 5 {
 		t.Errorf("node.Size after re-commit = %d, want 5", node2.Size)
 	}
-	_ = etag1 // currently unused — kept for future "etag bumped on retry" assertions if we add them
+	_ = etag1 // currently unused - kept for future "etag bumped on retry" assertions if we add them
 }
 
 // TestFinishUploadConcurrentSameSession runs two FinishUpload goroutines
@@ -2153,7 +2170,7 @@ func TestFinishUploadConcurrentSameSession(t *testing.T) {
 	if _, err := d.uploadCache.Append(session.ID, 0, bytes.NewReader([]byte("hello"))); err != nil {
 		t.Fatalf("uploadCache.Append: %v", err)
 	}
-	// Two "in flight" markers — one per concurrent FinishUpload caller.
+	// Two "in flight" markers - one per concurrent FinishUpload caller.
 	UploadInFlight.WithLabelValues("tus").Add(2)
 
 	var wg sync.WaitGroup
@@ -2164,7 +2181,7 @@ func TestFinishUploadConcurrentSameSession(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			// Each goroutine builds its own kvfsUpload from the shared
-			// session pointer (matches what tusd does — each PATCH
+			// session pointer (matches what tusd does - each PATCH
 			// constructs a fresh kvfsUpload via GetUpload).
 			u := &kvfsUpload{session: session, driver: d}
 			errs[i] = u.FinishUpload(ctx)
@@ -2174,7 +2191,7 @@ func TestFinishUploadConcurrentSameSession(t *testing.T) {
 
 	// At least ONE goroutine must have succeeded. The other may have
 	// succeeded too (idempotent re-commit) or failed cleanly on a CAS
-	// conflict — either outcome is acceptable, but a panic or a node
+	// conflict - either outcome is acceptable, but a panic or a node
 	// duplicate is not.
 	successCount := 0
 	for _, e := range errs {
@@ -2712,5 +2729,86 @@ func TestUploadWithTypedNilUserFailsCleanly(t *testing.T) {
 	var ur errtypes.UserRequired
 	if !errors.As(err, &ur) {
 		t.Fatalf("error %v (%T) is not UserRequired", err, err)
+	}
+}
+
+// --- GetUpload staged-size probe ---
+
+// sizeErrCache fails every Size probe; no other method runs in the paths
+// under test.
+type sizeErrCache struct {
+	UploadCache
+	err error
+}
+
+func (c *sizeErrCache) Size(string) (int64, error) { return 0, c.err }
+
+// A staging cache that cannot answer Size must fail GetUpload loudly:
+// silently resuming from the stale persisted offset re-appends bytes the
+// cache already staged.
+func TestGetUploadSizeProbeErrorFailsLoudly(t *testing.T) {
+	store := newMockMetadataStore()
+	d := testDriver(t, store, newMockBlobStore())
+	probeErr := errors.New("cache unavailable")
+	d.uploadCache = &sizeErrCache{err: probeErr}
+
+	session := makeSession("space-1", "parent-1", "test.txt")
+	session.Offset = 10
+	store.uploads[session.ID] = session
+
+	up, err := d.GetUpload(context.Background(), session.ID)
+	if err == nil {
+		t.Fatalf("GetUpload = (%v, nil) on a failed Size probe, want the error propagated", up)
+	}
+	if !errors.Is(err, probeErr) {
+		t.Fatalf("GetUpload error %v does not wrap the Size failure %v", err, probeErr)
+	}
+}
+
+// A clean zero from the cache is the empty-staging answer, not a failure:
+// the persisted offset stands.
+func TestGetUploadCleanZeroKeepsPersistedOffset(t *testing.T) {
+	store := newMockMetadataStore()
+	d := testDriver(t, store, newMockBlobStore()) // disk cache, nothing staged
+
+	session := makeSession("space-1", "parent-1", "test.txt")
+	session.Offset = 10
+	store.uploads[session.ID] = session
+
+	up, err := d.GetUpload(context.Background(), session.ID)
+	if err != nil {
+		t.Fatalf("GetUpload with empty staging: %v", err)
+	}
+	info, err := up.GetInfo(context.Background())
+	if err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	if info.Offset != 10 {
+		t.Fatalf("Offset = %d, want the persisted 10", info.Offset)
+	}
+}
+
+// --- upload-age gauges from raw bucket entries ---
+
+// Undecodable entries age by their revision's Created stamp, so a corrupt
+// session older than every live one still drives the oldest-age gauge and
+// is counted distinctly.
+func TestUpdateUploadAgeEntryMetricsCountsUndecodable(t *testing.T) {
+	now := time.Now()
+	ttl := int64(uploadSessionTTL.Seconds())
+	entries := []*UploadEntry{
+		{Key: "live", Session: &UploadSession{ID: "live", Expires: now.Unix() + ttl - 3600}}, // ~1h old
+		{Key: "corrupt", Created: now.Add(-5 * time.Hour)},
+	}
+
+	if got := updateUploadAgeEntryMetrics("entry-ages", entries); got != 1 {
+		t.Fatalf("undecodable = %d, want 1", got)
+	}
+	pfx := map[string]string{"prefix": "entry-ages"}
+	if v := getGaugeValue(t, "kvfs_upload_sessions_total", pfx); v != 2 {
+		t.Fatalf("sessions_total = %v, want 2 (live + undecodable)", v)
+	}
+	if v := getGaugeValue(t, "kvfs_oldest_upload_age_seconds", pfx); v < 17900 || v > 18100 {
+		t.Fatalf("oldest_age = %v, want ~18000 from the corrupt entry's Created stamp", v)
 	}
 }

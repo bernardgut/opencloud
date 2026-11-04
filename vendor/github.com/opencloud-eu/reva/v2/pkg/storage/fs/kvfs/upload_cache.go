@@ -71,7 +71,7 @@ type UploadCache interface {
 // Trade-offs (documented for operators):
 //   - μs-latency Append via the kernel page cache.
 //   - No pod-restart resilience (emptyDir loses files on pod kill). Real
-//     production reva deployments at scale accept this — TUS lets the
+//     production reva deployments at scale accept this - TUS lets the
 //     client resume from offset 0 if a session vanishes.
 //   - Single-pod scope. Sticky sessions (ClientIP affinity, already
 //     configured on the opencloud Service) handle the common case. Cross-
@@ -164,7 +164,7 @@ func (c *diskUploadCache) BytesInFlight() int64 {
 // with 3x bandwidth amplification.
 
 // natsStreamUploadCacheOptions holds the per-instance config for the cache.
-// Defaults are filled in by Options.SetDefaults — see options.go.
+// Defaults are filled in by Options.SetDefaults - see options.go.
 type natsStreamUploadCacheOptions struct {
 	// StreamName is the JetStream stream name. The stream is created on
 	// first use if missing. Different KVStore instances (storage-users vs.
@@ -198,7 +198,7 @@ type natsStreamUploadCache struct {
 }
 
 // newNATSStreamUploadCache binds (or creates) the stream and returns a cache.
-// Caller owns the JetStream context — we share it with KVStore via
+// Caller owns the JetStream context - we share it with KVStore via
 // KVStore.JetStream() and never close it ourselves.
 func newNATSStreamUploadCache(js nats.JetStreamContext, opts natsStreamUploadCacheOptions, log *zerolog.Logger) (*natsStreamUploadCache, error) {
 	if log == nil {
@@ -212,7 +212,7 @@ func newNATSStreamUploadCache(js nats.JetStreamContext, opts natsStreamUploadCac
 		return nil, errors.New("natsStreamUploadCache: subject prefix required")
 	}
 	if opts.MaxChunkBytes <= 0 {
-		opts.MaxChunkBytes = 8 * 1024 * 1024 // 8 MiB — well under 16 MiB max_payload
+		opts.MaxChunkBytes = 8 * 1024 * 1024 // 8 MiB - well under 16 MiB max_payload
 	}
 	if opts.Replicas <= 0 {
 		opts.Replicas = 1
@@ -231,7 +231,7 @@ func newNATSStreamUploadCache(js nats.JetStreamContext, opts natsStreamUploadCac
 		Replicas:    opts.Replicas,
 		MaxAge:      opts.MaxAge,
 		MaxBytes:    opts.MaxBytes,
-		// Discard new writes when full — operators get a clear backpressure
+		// Discard new writes when full - operators get a clear backpressure
 		// signal rather than silent loss of older in-flight uploads.
 		Discard: nats.DiscardNew,
 		// Per-message hard cap; must stay <= the NATS server's
@@ -241,15 +241,15 @@ func newNATSStreamUploadCache(js nats.JetStreamContext, opts natsStreamUploadCac
 	}
 
 	if _, err := js.StreamInfo(opts.StreamName); err != nil {
-		// Doesn't exist — create.
+		// Doesn't exist - create.
 		if _, err := js.AddStream(cfg); err != nil {
 			return nil, errors.Wrapf(err, "natsStreamUploadCache: create stream %q", opts.StreamName)
 		}
 	} else {
-		// Exists — reconcile config drift (e.g. MaxBytes raised). Update
+		// Exists - reconcile config drift (e.g. MaxBytes raised). Update
 		// is a no-op if the config matches.
 		if _, err := js.UpdateStream(cfg); err != nil {
-			// Non-fatal — config-drift updates are best-effort. Log and
+			// Non-fatal - config-drift updates are best-effort. Log and
 			// continue; the existing stream still works.
 			log.Warn().Err(err).Str("stream", opts.StreamName).
 				Msg("natsStreamUploadCache: UpdateStream config reconcile failed; continuing with existing stream config")
@@ -270,7 +270,7 @@ func (c *natsStreamUploadCache) Size(sessionID string) (int64, error) {
 	msg, err := c.js.GetLastMsg(c.opts.StreamName, c.subject(sessionID))
 	if err != nil {
 		// Not-found is the only size-zero signal; every other failure
-		// (timeout, leader election, closed connection) must surface —
+		// (timeout, leader election, closed connection) must surface -
 		// GetLastMsg returns a nil msg on ALL error paths, so a nil check
 		// here would silently report an empty staging area.
 		if errors.Is(err, nats.ErrMsgNotFound) {
@@ -339,7 +339,7 @@ var uploadCacheIdleTimeout = 30 * time.Second
 // push to S3.
 func (c *natsStreamUploadCache) Reader(sessionID string) (io.ReadCloser, error) {
 	// Leader read: the last staged message names the staged size. Nothing
-	// staged — return an empty reader rather than spin up a consumer.
+	// staged - return an empty reader rather than spin up a consumer.
 	last, err := c.js.GetLastMsg(c.opts.StreamName, c.subject(sessionID))
 	if err != nil {
 		if errors.Is(err, nats.ErrMsgNotFound) {
@@ -369,8 +369,10 @@ func (c *natsStreamUploadCache) Reader(sessionID string) (io.ReadCloser, error) 
 		}
 		defer sub.Unsubscribe()
 
-		// Bytes appended past the probe belong to a protocol-violating
-		// writer; the declared-size guards in the blobstore reject them.
+		// A consistent staging is contiguous from zero, so every message's
+		// Upload-Offset header must equal the bytes delivered so far. A gap
+		// or regression means the stream does not hold the body the probe
+		// declared - fail the pipe loudly, never deliver a silently wrong body.
 		var written int64
 		for written < expected {
 			msg, err := sub.NextMsg(uploadCacheIdleTimeout)
@@ -384,11 +386,26 @@ func (c *natsStreamUploadCache) Reader(sessionID string) (io.ReadCloser, error) 
 				_ = pw.CloseWithError(errors.Wrap(err, "natsStreamUploadCache: NextMsg"))
 				return
 			}
+			gotHeader := msg.Header.Get("Upload-Offset")
+			if gotOffset, perr := strconv.ParseInt(gotHeader, 10, 64); perr != nil || gotOffset != written {
+				_ = pw.CloseWithError(errors.Errorf(
+					"natsStreamUploadCache: staged body not contiguous: expected offset %d, got %q (session %s)",
+					written, gotHeader, sessionID))
+				return
+			}
 			if _, err := pw.Write(msg.Data); err != nil {
 				// Reader closed early (caller aborted). Stop draining.
 				return
 			}
 			written += int64(len(msg.Data))
+		}
+		// The loop stops at the probe-declared size, so bytes appended past
+		// the probe are never read. Landing past it means the probe's last
+		// message regressed against the sequence - refuse the padded body.
+		if written != expected {
+			_ = pw.CloseWithError(errors.Errorf(
+				"natsStreamUploadCache: staged body not contiguous: delivered %d bytes, probe declared %d (session %s)",
+				written, expected, sessionID))
 		}
 	}()
 
@@ -409,5 +426,5 @@ func (c *natsStreamUploadCache) Drop(sessionID string) error {
 	return nil
 }
 
-// Close releases nothing — the JetStreamContext is owned by KVStore.
+// Close releases nothing - the JetStreamContext is owned by KVStore.
 func (c *natsStreamUploadCache) Close() error { return nil }

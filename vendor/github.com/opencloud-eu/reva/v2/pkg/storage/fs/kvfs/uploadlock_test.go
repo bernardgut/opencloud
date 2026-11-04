@@ -207,8 +207,8 @@ func TestFinishUpload_LockedDiscardsTheSession(t *testing.T) {
 	}
 }
 
-// Only Locked discards: other refusals keep the session for a retry.
-func TestFinishUpload_LockMismatchKeepsTheSession(t *testing.T) {
+// A lock-id mismatch is terminal too: the session is discarded with a 412.
+func TestFinishUpload_LockMismatchDiscardsTheSession(t *testing.T) {
 	d, store, _, _ := emptySaveFixture(t)
 	lockFile(store, "lock-123")
 	ctx := lockCtx("lock-123")
@@ -224,11 +224,13 @@ func TestFinishUpload_LockMismatchKeepsTheSession(t *testing.T) {
 		t.Fatalf("WriteChunk: %v", err)
 	}
 	lockFile(store, "lock-789")
-	if err := up.FinishUpload(testContext()); !isAborted(err) {
-		t.Fatalf("FinishUpload with a replaced lock = %v, want Aborted", err)
+	err = up.FinishUpload(testContext())
+	var te tusd.Error
+	if !errors.As(err, &te) || te.HTTPResponse.StatusCode != 412 {
+		t.Fatalf("FinishUpload with a replaced lock = %v, want a 412 tusd error", err)
 	}
-	if _, err := store.GetUpload(res["tus"]); err != nil {
-		t.Errorf("the session was dropped on a lock mismatch: %v", err)
+	if _, err := store.GetUpload(res["tus"]); err != ErrNotFound {
+		t.Errorf("the session survived a lock mismatch (err %v)", err)
 	}
 }
 

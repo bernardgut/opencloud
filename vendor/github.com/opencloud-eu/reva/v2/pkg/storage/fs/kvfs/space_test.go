@@ -18,18 +18,39 @@ package kvfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	user "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
+	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 
 	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
+	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v2/pkg/storage"
 )
+
+// isAlreadyExistsErr matches the exact contract the storageprovider depends
+// on: a bare errtypes.AlreadyExists (its type switch does not unwrap).
+func isAlreadyExistsErr(err error) bool {
+	_, ok := err.(errtypes.AlreadyExists)
+	return ok
+}
+
+// countPersonalSpaces counts personal spaces for owner directly in the mock.
+func countPersonalSpaces(store *mockMetadataStore, ownerID string) int {
+	n := 0
+	for _, s := range store.spaces {
+		if s.Type == "personal" && s.Owner == ownerID {
+			n++
+		}
+	}
+	return n
+}
 
 func deleteSpaceRequest(spaceID string) *provider.DeleteStorageSpaceRequest {
 	return &provider.DeleteStorageSpaceRequest{
@@ -154,7 +175,7 @@ func TestDeleteStorageSpace_CleansUpVersions(t *testing.T) {
 		Key: "v1", NodeID: "file-1", SpaceID: "space-1",
 		BlobID: "ver-blob", BlobSize: 12, Size: 12,
 	})
-	// Version from another space — should NOT be deleted
+	// Version from another space - should NOT be deleted
 	store.versions = append(store.versions, &VersionEntry{
 		Key: "v2", NodeID: "other-file", SpaceID: "other-space",
 		BlobID: "other-blob", BlobSize: 5, Size: 5,
@@ -379,7 +400,7 @@ func TestListUploadsBySpace_FiltersCorrectly(t *testing.T) {
 	store.uploads["u2"] = &UploadSession{ID: "u2", SpaceID: "s1", BlobID: "b2", Storage: map[string]string{}}
 	store.uploads["u3"] = &UploadSession{ID: "u3", SpaceID: "s2", BlobID: "b3", Storage: map[string]string{}}
 
-	s1Uploads, err := store.ListUploadsBySpace("s1")
+	s1Uploads, _, err := store.ListUploadsBySpace("s1")
 	if err != nil {
 		t.Fatalf("ListUploadsBySpace failed: %v", err)
 	}
@@ -387,7 +408,7 @@ func TestListUploadsBySpace_FiltersCorrectly(t *testing.T) {
 		t.Fatalf("expected 2 uploads for s1, got %d", len(s1Uploads))
 	}
 
-	s2Uploads, err := store.ListUploadsBySpace("s2")
+	s2Uploads, _, err := store.ListUploadsBySpace("s2")
 	if err != nil {
 		t.Fatalf("ListUploadsBySpace failed: %v", err)
 	}
@@ -398,7 +419,7 @@ func TestListUploadsBySpace_FiltersCorrectly(t *testing.T) {
 		t.Errorf("expected upload u3, got %s", s2Uploads[0].ID)
 	}
 
-	empty, err := store.ListUploadsBySpace("nonexistent")
+	empty, _, err := store.ListUploadsBySpace("nonexistent")
 	if err != nil {
 		t.Fatalf("ListUploadsBySpace for nonexistent space failed: %v", err)
 	}
@@ -742,22 +763,68 @@ func TestCreateStorageSpace_PersonalIsDeterministic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first CreateStorageSpace failed: %v", err)
 	}
-	second, err := d.CreateStorageSpace(ctx, createPersonalReq("Alice"))
-	if err != nil {
-		t.Fatalf("second CreateStorageSpace failed: %v", err)
+	if first.StorageSpace.Id.OpaqueId != "alice" {
+		t.Errorf("expected owner-derived space ID 'alice', got %s", first.StorageSpace.Id.OpaqueId)
 	}
-	if first.StorageSpace.Id.OpaqueId != second.StorageSpace.Id.OpaqueId {
-		t.Errorf("expected identical space IDs across calls, got %s vs %s",
-			first.StorageSpace.Id.OpaqueId, second.StorageSpace.Id.OpaqueId)
+	// Determinism manifests as dedup: the repeat call cannot mint a
+	// second ID, it reports the existing space.
+	if _, err := d.CreateStorageSpace(ctx, createPersonalReq("Alice")); !isAlreadyExistsErr(err) {
+		t.Fatalf("second CreateStorageSpace: want errtypes.AlreadyExists, got %v", err)
 	}
-	personalCount := 0
-	for _, s := range store.spaces {
-		if s.Type == "personal" && s.Owner == "alice" {
-			personalCount++
-		}
+	if got := countPersonalSpaces(store, "alice"); got != 1 {
+		t.Errorf("expected exactly 1 personal space for alice in store, got %d", got)
 	}
-	if personalCount != 1 {
-		t.Errorf("expected exactly 1 personal space for alice in store, got %d", personalCount)
+}
+
+func TestCreateStorageSpace_PersonalExistingReturnsAlreadyExists(t *testing.T) {
+	// Repeat create after a successful create: no OK + existing-space
+	// response (the old contract), a bare errtypes.AlreadyExists instead -
+	// the storageprovider maps it to CODE_ALREADY_EXISTS with a nil
+	// StorageSpace, so the events middleware publishes no SpaceCreated.
+	store := newMockMetadataStore()
+	d := testDriver(t, store, newMockBlobStore())
+	ctx := userCtxWithDisplayName("alice", "Alice")
+
+	if _, err := d.CreateStorageSpace(ctx, createPersonalReq("Alice")); err != nil {
+		t.Fatalf("first CreateStorageSpace failed: %v", err)
+	}
+	resp, err := d.CreateStorageSpace(ctx, createPersonalReq("Alice"))
+	if resp != nil {
+		t.Errorf("repeat create must not return a response, got %+v", resp)
+	}
+	aerr, ok := err.(errtypes.AlreadyExists)
+	if !ok {
+		t.Fatalf("repeat create: want bare errtypes.AlreadyExists, got %T: %v", err, err)
+	}
+	if string(aerr) != "kvfs: spaces: space already exists" {
+		t.Errorf("unexpected AlreadyExists message: %q", string(aerr))
+	}
+	if got := countPersonalSpaces(store, "alice"); got != 1 {
+		t.Errorf("expected exactly 1 personal space for alice in store, got %d", got)
+	}
+}
+
+func TestCreateStorageSpace_ListSpacesErrorSurfaces(t *testing.T) {
+	// A failing dedup listing must surface, not report AlreadyExists (the
+	// check is unverified) and not fall through to a create attempt.
+	store := newMockMetadataStore()
+	boom := errors.New("kv listing down")
+	failing := &failingListingStore{MetadataStore: store, listSpacesErr: boom}
+	d := testDriverWithStore(t, failing, newMockBlobStore())
+	ctx := userCtxWithDisplayName("alice", "Alice")
+
+	resp, err := d.CreateStorageSpace(ctx, createPersonalReq("Alice"))
+	if err == nil {
+		t.Fatalf("want the listing error surfaced, got response %+v", resp)
+	}
+	if isAlreadyExistsErr(err) {
+		t.Fatalf("unverified existence check must not report AlreadyExists: %v", err)
+	}
+	if !errors.Is(err, boom) {
+		t.Errorf("want the listing failure as cause, got: %v", err)
+	}
+	if got := countPersonalSpaces(store, "alice"); got != 0 {
+		t.Errorf("no create attempt may follow a failed dedup check, found %d spaces", got)
 	}
 }
 
@@ -776,20 +843,24 @@ func TestCreateStorageSpace_PersonalIDEqualsOwner(t *testing.T) {
 }
 
 func TestCreateStorageSpace_PersonalRaceProducesOne(t *testing.T) {
-	// 20 goroutines all racing to create alice's personal space. After
-	// the race, exactly one personal space exists in the store, every
-	// goroutine got the same ID back, and none returned an error.
-	// Reduces the parallel sign-in race that historically produced
-	// duplicate personal spaces to a unit-test fixture.
+	// 20 goroutines race to create alice's personal space. Exactly one
+	// wins and gets the created space back; every loser gets a bare
+	// errtypes.AlreadyExists, from the dedup fast-path or from a rev=0
+	// CAS conflict on the deterministic ID. Deterministic by
+	// construction: no retry loop, no winner-visibility wait, no third
+	// outcome. Reduces the parallel sign-in race that historically
+	// produced duplicate personal spaces to a unit-test fixture.
 	store := newMockMetadataStore()
 	d := testDriver(t, store, newMockBlobStore())
 	ctx := userCtxWithDisplayName("alice", "Alice")
 
 	const N = 20
 	var (
-		wg       sync.WaitGroup
-		errCount atomic.Int32
-		ids      sync.Map
+		wg            sync.WaitGroup
+		winners       atomic.Int32
+		alreadyExists atomic.Int32
+		otherErrs     atomic.Int32
+		winnerIDs     sync.Map
 	)
 	wg.Add(N)
 	start := make(chan struct{})
@@ -798,40 +869,68 @@ func TestCreateStorageSpace_PersonalRaceProducesOne(t *testing.T) {
 			defer wg.Done()
 			<-start
 			resp, err := d.CreateStorageSpace(ctx, createPersonalReq("Alice"))
-			if err != nil {
-				errCount.Add(1)
-				return
+			switch {
+			case err == nil:
+				if resp.Status.Code != rpc.Code_CODE_OK || resp.StorageSpace == nil {
+					otherErrs.Add(1)
+					t.Errorf("winner response must be OK with a space, got %+v", resp)
+					return
+				}
+				winners.Add(1)
+				winnerIDs.Store(resp.StorageSpace.Id.OpaqueId, struct{}{})
+			case isAlreadyExistsErr(err):
+				alreadyExists.Add(1)
+			default:
+				otherErrs.Add(1)
+				t.Errorf("unexpected error shape: %T: %v", err, err)
 			}
-			ids.Store(resp.StorageSpace.Id.OpaqueId, struct{}{})
 		}()
 	}
 	close(start)
 	wg.Wait()
 
-	if got := errCount.Load(); got != 0 {
-		t.Errorf("expected 0 errors across %d racing creates, got %d", N, got)
+	if got := winners.Load(); got != 1 {
+		t.Errorf("expected exactly 1 winner across %d racing creates, got %d", N, got)
 	}
-	idCount := 0
-	var seenID string
-	ids.Range(func(k, _ any) bool {
-		idCount++
-		seenID = k.(string)
+	if got := alreadyExists.Load(); got != N-1 {
+		t.Errorf("expected %d AlreadyExists losers, got %d", N-1, got)
+	}
+	if got := otherErrs.Load(); got != 0 {
+		t.Errorf("expected 0 other outcomes, got %d", got)
+	}
+	winnerIDs.Range(func(k, _ any) bool {
+		if k.(string) != "alice" {
+			t.Errorf("expected deterministic ID 'alice', got %q", k)
+		}
 		return true
 	})
-	if idCount != 1 {
-		t.Errorf("expected all %d goroutines to see the same space ID, saw %d distinct", N, idCount)
+	if got := countPersonalSpaces(store, "alice"); got != 1 {
+		t.Errorf("expected exactly 1 personal space in store after race, got %d", got)
 	}
-	if seenID != "alice" {
-		t.Errorf("expected deterministic ID 'alice', got %q", seenID)
+}
+
+// The CAS-loss arm on its own: a rev=0 conflict on the deterministic id
+// answers the bare errtypes.AlreadyExists the storageprovider type-switches
+// on, with nothing created by the loser.
+func TestCreateStorageSpace_PersonalCASConflictIsAlreadyExists(t *testing.T) {
+	store := newMockMetadataStore()
+	d := testDriver(t, store, newMockBlobStore())
+	ctx := userCtxWithDisplayName("alice", "Alice")
+	store.injectCASFailures(1) // the root-node create loses to a concurrent creator
+
+	resp, err := d.CreateStorageSpace(ctx, createPersonalReq("Alice"))
+	if resp != nil {
+		t.Errorf("the CAS loser must not return a response, got %+v", resp)
 	}
-	personalCount := 0
-	for _, s := range store.spaces {
-		if s.Type == "personal" && s.Owner == "alice" {
-			personalCount++
-		}
+	aerr, ok := err.(errtypes.AlreadyExists)
+	if !ok {
+		t.Fatalf("CAS-loss arm: want bare errtypes.AlreadyExists, got %T: %v", err, err)
 	}
-	if personalCount != 1 {
-		t.Errorf("expected exactly 1 personal space in store after race, got %d", personalCount)
+	if string(aerr) != "kvfs: spaces: space already exists" {
+		t.Errorf("unexpected AlreadyExists message: %q", string(aerr))
+	}
+	if got := countPersonalSpaces(store, "alice"); got != 0 {
+		t.Errorf("the CAS loser created %d personal spaces, want 0", got)
 	}
 }
 
@@ -840,7 +939,7 @@ func TestCreateStorageSpace_AcceptsSpaceIdOpaqueKey(t *testing.T) {
 	d := testDriver(t, store, newMockBlobStore())
 	ctx := userCtxWithDisplayName("alice", "Alice")
 
-	// "space_id" — the gateway / CreateHome convention.
+	// "space_id" - the gateway / CreateHome convention.
 	resp, err := d.CreateStorageSpace(ctx, createProjectReqWithSpaceID("Proj", "space_id", "proj-deadbeef"))
 	if err != nil {
 		t.Fatalf("CreateStorageSpace failed: %v", err)
@@ -855,7 +954,7 @@ func TestCreateStorageSpace_AcceptsSpaceidOpaqueKey(t *testing.T) {
 	d := testDriver(t, store, newMockBlobStore())
 	ctx := userCtxWithDisplayName("alice", "Alice")
 
-	// "spaceid" — the legacy / decomposedfs convention.
+	// "spaceid" - the legacy / decomposedfs convention.
 	resp, err := d.CreateStorageSpace(ctx, createProjectReqWithSpaceID("Proj", "spaceid", "proj-cafef00d"))
 	if err != nil {
 		t.Fatalf("CreateStorageSpace failed: %v", err)

@@ -99,11 +99,14 @@ type KVFSDriver struct {
 	// ChildrenMaxValueSize raises the per-value byte cap on the children bucket; allows larger directories. Zero means use NATS default (1 MiB).
 	ChildrenMaxValueSize int32 `yaml:"children_max_value_size" env:"STORAGE_SYSTEM_KVFS_CHILDREN_MAX_VALUE_SIZE" desc:"Maximum bytes per children-bucket value. NATS server max_payload caps this. Zero = NATS default." introductionVersion:"1.0.0"`
 
-	// MaxCASRetries bounds every CAS retry loop in the driver. Zero means use the package default (10).
-	MaxCASRetries int `yaml:"max_cas_retries" env:"STORAGE_SYSTEM_KVFS_MAX_CAS_RETRIES" desc:"Maximum CAS retry attempts per write. Default: 10." introductionVersion:"1.0.0"`
+	// MaxCASRetries bounds every CAS retry loop in the driver. Zero means use the package default (100).
+	MaxCASRetries int `yaml:"max_cas_retries" env:"STORAGE_SYSTEM_KVFS_MAX_CAS_RETRIES" desc:"Maximum CAS retry attempts per write. Default: 100." introductionVersion:"1.0.0"`
 
 	// AuthoritativeReadTimeout bounds the single leader read confirming a direct KV miss.
 	AuthoritativeReadTimeout time.Duration `yaml:"authoritative_read_timeout" env:"STORAGE_SYSTEM_KVFS_AUTHORITATIVE_READ_TIMEOUT" desc:"Upper bound for the authoritative leader read that confirms a KV miss. Default: 5s." introductionVersion:"%%NEXT%%"`
+
+	// ListingTimeout bounds a whole KV listing drain; an unprovable listing fails loudly.
+	ListingTimeout time.Duration `yaml:"listing_timeout" env:"STORAGE_SYSTEM_KVFS_LISTING_TIMEOUT" desc:"Upper bound for one KV listing to prove completeness. Default: 60s." introductionVersion:"%%NEXT%%"`
 
 	// MaxDeleteDepth bounds recursive delete traversal (trash purge, space delete).
 	MaxDeleteDepth int `yaml:"max_delete_depth" env:"STORAGE_SYSTEM_KVFS_MAX_DELETE_DEPTH" desc:"Maximum directory nesting depth a recursive delete (trash purge, space delete) traverses before failing with a 4xx. Guards the runtime stack. Default: 100." introductionVersion:"1.0.0"`
@@ -113,9 +116,13 @@ type KVFSDriver struct {
 	// own GC to reap expired upload sessions and crash residue.
 	GCEnabled    bool   `yaml:"gc_enabled" env:"STORAGE_SYSTEM_KVFS_GC_ENABLED" desc:"Enable background S3 blob garbage collection. Default: false." introductionVersion:"1.0.0"`
 	GCInterval   string `yaml:"gc_interval" env:"STORAGE_SYSTEM_KVFS_GC_INTERVAL" desc:"Interval between GC cycles. Default: 24h." introductionVersion:"1.0.0"`
-	GCDryRun     bool   `yaml:"gc_dry_run" env:"STORAGE_SYSTEM_KVFS_GC_DRY_RUN" desc:"Log orphaned blobs without deleting them. Default: true." introductionVersion:"1.0.0"`
+	GCDryRun     bool   `yaml:"gc_dry_run" env:"STORAGE_SYSTEM_KVFS_GC_DRY_RUN" desc:"Log orphaned blobs without deleting them. Default: false." introductionVersion:"1.0.0"`
 	GCMinAge     string `yaml:"gc_min_age" env:"STORAGE_SYSTEM_KVFS_GC_MIN_AGE" desc:"Minimum blob age before GC considers it. Default: 24h." introductionVersion:"1.0.0"`
 	GCRunOnStart bool   `yaml:"gc_run_on_start" env:"STORAGE_SYSTEM_KVFS_GC_RUN_ON_START" desc:"Run first GC cycle immediately on startup. Default: false." introductionVersion:"1.0.0"`
+
+	// Expired upload sessions are reaped between GC cycles so a stuck session
+	// or a failing multipart abort surfaces within the hour, not the day.
+	GCUploadReapInterval string `yaml:"gc_upload_reap_interval" env:"STORAGE_SYSTEM_KVFS_GC_UPLOAD_REAP_INTERVAL" desc:"Interval between upload session reap ticks, which compact the uploads bucket and reap expired sessions between GC cycles. 0 disables the ticker. Default: 1h." introductionVersion:"%%NEXT%%"`
 
 	// S3 blob storage
 	S3Region    string `yaml:"s3_region" env:"STORAGE_SYSTEM_KVFS_S3_REGION" desc:"Region of the S3 bucket." introductionVersion:"1.0.0"`

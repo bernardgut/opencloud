@@ -424,6 +424,8 @@ func KVFS(cfg *config.Config) map[string]interface{} {
 		"gc_dry_run":         cfg.Drivers.KVFS.GCDryRun,
 		"gc_min_age":         cfg.Drivers.KVFS.GCMinAge,
 		"gc_run_on_start":    cfg.Drivers.KVFS.GCRunOnStart,
+		// Upload sessions are reaped between GC cycles on their own ticker.
+		"gc_upload_reap_interval": cfg.Drivers.KVFS.GCUploadReapInterval,
 		// GC identity-orphan reaping: the driver resolves space-owner liveness
 		// through the gateway as the service account. storage-system leaves the
 		// service-account fields empty (no personal spaces) so its resolver stays
@@ -433,9 +435,9 @@ func KVFS(cfg *config.Config) map[string]interface{} {
 		"service_account_secret":      cfg.ServiceAccount.ServiceAccountSecret,
 		"max_cas_retries":             cfg.Drivers.KVFS.MaxCASRetries,
 		"authoritative_read_timeout":  cfg.Drivers.KVFS.AuthoritativeReadTimeout,
+		"listing_timeout":             cfg.Drivers.KVFS.ListingTimeout,
 		"max_delete_depth":            cfg.Drivers.KVFS.MaxDeleteDepth,
 		"children_max_value_size":     cfg.Drivers.KVFS.ChildrenMaxValueSize,
-		"small_file_threshold":        cfg.Drivers.KVFS.SmallFileThreshold,
 		"upload_backend":              cfg.Drivers.KVFS.UploadBackend,
 		"upload_tmp_dir":              cfg.Drivers.KVFS.UploadTmpDir,
 		"upload_nats_stream":          cfg.Drivers.KVFS.UploadNATSStream,

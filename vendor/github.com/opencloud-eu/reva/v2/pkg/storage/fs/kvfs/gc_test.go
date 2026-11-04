@@ -834,7 +834,7 @@ func TestReconcileChildren_StaleEntryFromAbortedMove(t *testing.T) {
 	store.children["s1.new-dir"] = ChildMap{"file.txt": "victim"}
 	store.childRevs["s1.new-dir"] = 1
 
-	reconciled := gc.reconcileChildren(context.Background(), "s1")
+	reconciled := gc.reconcileChildren(context.Background(), "s1", &GCResult{})
 
 	if reconciled != 1 {
 		t.Errorf("reconciled = %d, want 1", reconciled)
@@ -860,7 +860,7 @@ func TestReconcileChildren_DanglingEntryAfterDelete(t *testing.T) {
 	store.children["s1.dir"] = ChildMap{"ghost.txt": "no-such-node"}
 	store.childRevs["s1.dir"] = 1
 
-	reconciled := gc.reconcileChildren(context.Background(), "s1")
+	reconciled := gc.reconcileChildren(context.Background(), "s1", &GCResult{})
 	if reconciled != 1 {
 		t.Errorf("reconciled = %d, want 1", reconciled)
 	}
@@ -884,7 +884,7 @@ func TestReconcileChildren_HealthyChildrenUntouched(t *testing.T) {
 	store.children["s1.dir"] = ChildMap{"a.txt": "f1", "b.txt": "f2"}
 	store.childRevs["s1.dir"] = 1
 
-	reconciled := gc.reconcileChildren(context.Background(), "s1")
+	reconciled := gc.reconcileChildren(context.Background(), "s1", &GCResult{})
 	if reconciled != 0 {
 		t.Errorf("reconciled = %d, want 0 on a healthy tree", reconciled)
 	}
@@ -910,7 +910,7 @@ func TestReconcileChildren_DryRunDoesNotMutate(t *testing.T) {
 	store.children["s1.new-dir"] = ChildMap{"file.txt": "victim"}
 	store.childRevs["s1.new-dir"] = 1
 
-	reconciled := gc.reconcileChildren(context.Background(), "s1")
+	reconciled := gc.reconcileChildren(context.Background(), "s1", &GCResult{})
 	if reconciled != 1 {
 		t.Errorf("reconciled (counter) = %d, want 1 even in dry-run", reconciled)
 	}
@@ -938,12 +938,12 @@ func TestReconcileTrash_StaleEntryFromAbortedRestore(t *testing.T) {
 	store.childRevs["s1.dir"] = 1
 	store.trash["s1.t1"] = &TrashEntry{Key: "t1", NodeID: "victim", SpaceID: "s1"}
 
-	reconciled := gc.reconcileTrash(context.Background(), "s1", time.Now())
+	reconciled := gc.reconcileTrash(context.Background(), "s1", time.Now(), &GCResult{})
 
 	if reconciled != 1 {
 		t.Errorf("reconciled = %d, want 1", reconciled)
 	}
-	if _, err := store.GetTrash("s1", "t1"); err == nil {
+	if _, _, err := store.GetTrash("s1", "t1"); err == nil {
 		t.Error("stale trash entry should have been deleted")
 	}
 	node, _, _ := store.GetNode("s1", "victim")
@@ -964,11 +964,11 @@ func TestReconcileTrash_LegitimateTrashUntouched(t *testing.T) {
 	store.childRevs["s1.dir"] = 1
 	store.trash["s1.t1"] = &TrashEntry{Key: "t1", NodeID: "deleted-node", SpaceID: "s1"}
 
-	reconciled := gc.reconcileTrash(context.Background(), "s1", time.Now())
+	reconciled := gc.reconcileTrash(context.Background(), "s1", time.Now(), &GCResult{})
 	if reconciled != 0 {
 		t.Errorf("reconciled = %d, want 0 for legitimate trash", reconciled)
 	}
-	if _, err := store.GetTrash("s1", "t1"); err != nil {
+	if _, _, err := store.GetTrash("s1", "t1"); err != nil {
 		t.Error("legitimate trash entry must be preserved")
 	}
 }
@@ -976,7 +976,7 @@ func TestReconcileTrash_LegitimateTrashUntouched(t *testing.T) {
 func TestReconcileTrash_TrashedDirectoryUntouched(t *testing.T) {
 	// A directory node exists in oc-nodes (KVFS keeps dir nodes alive
 	// during trash) but is NOT listed in any parent's children map.
-	// The trash entry should be preserved — the directory is still trashed.
+	// The trash entry should be preserved - the directory is still trashed.
 	store := newMockMetadataStore()
 	blob := newMockBlobStore()
 	gc := testGC(store, blob, false)
@@ -991,11 +991,11 @@ func TestReconcileTrash_TrashedDirectoryUntouched(t *testing.T) {
 	store.childRevs["s1.trashed-dir"] = 1
 	store.trash["s1.t1"] = &TrashEntry{Key: "t1", NodeID: "trashed-dir", SpaceID: "s1"}
 
-	reconciled := gc.reconcileTrash(context.Background(), "s1", time.Now())
+	reconciled := gc.reconcileTrash(context.Background(), "s1", time.Now(), &GCResult{})
 	if reconciled != 0 {
 		t.Errorf("reconciled = %d, want 0 for trashed directory", reconciled)
 	}
-	if _, err := store.GetTrash("s1", "t1"); err != nil {
+	if _, _, err := store.GetTrash("s1", "t1"); err != nil {
 		t.Error("trash entry for unreachable directory must be preserved")
 	}
 }
@@ -1014,11 +1014,11 @@ func TestReconcileTrash_DryRunDoesNotMutate(t *testing.T) {
 	store.childRevs["s1.dir"] = 1
 	store.trash["s1.t1"] = &TrashEntry{Key: "t1", NodeID: "victim", SpaceID: "s1"}
 
-	reconciled := gc.reconcileTrash(context.Background(), "s1", time.Now())
+	reconciled := gc.reconcileTrash(context.Background(), "s1", time.Now(), &GCResult{})
 	if reconciled != 1 {
 		t.Errorf("reconciled (counter) = %d, want 1 even in dry-run", reconciled)
 	}
-	if _, err := store.GetTrash("s1", "t1"); err != nil {
+	if _, _, err := store.GetTrash("s1", "t1"); err != nil {
 		t.Error("dry-run must not delete; stale trash entry still expected")
 	}
 }
@@ -1074,7 +1074,7 @@ func lockHolder(store *mockMetadataStore, key string) string {
 	return ""
 }
 
-// TestRunInitialSweepWithRetry_LockBusyThenSucceeds — lock initially held
+// TestRunInitialSweepWithRetry_LockBusyThenSucceeds - lock initially held
 // by a "stale prior-pod" entry, expires shortly, retry loop acquires it
 // on the next iteration and sweeps successfully.
 func TestRunInitialSweepWithRetry_LockBusyThenSucceeds(t *testing.T) {
@@ -1107,7 +1107,7 @@ func TestRunInitialSweepWithRetry_LockBusyThenSucceeds(t *testing.T) {
 	}
 }
 
-// TestRunInitialSweepWithRetry_DeadlineExceeded — lock stays held for the
+// TestRunInitialSweepWithRetry_DeadlineExceeded - lock stays held for the
 // entire test window; retry loop gives up after 2 × gcLockTTL without
 // panicking or leaking the goroutine.
 func TestRunInitialSweepWithRetry_DeadlineExceeded(t *testing.T) {
@@ -1141,7 +1141,7 @@ func TestRunInitialSweepWithRetry_DeadlineExceeded(t *testing.T) {
 	}
 }
 
-// TestRunInitialSweepWithRetry_StopAbortsRetry — closing stopCh during the
+// TestRunInitialSweepWithRetry_StopAbortsRetry - closing stopCh during the
 // retry wait returns promptly without finishing the sweep.
 func TestRunInitialSweepWithRetry_StopAbortsRetry(t *testing.T) {
 	store := newMockMetadataStore()
@@ -1570,7 +1570,7 @@ func TestReconcileChildren_KeepsEntryCreatedDuringSweep(t *testing.T) {
 	log := zerolog.Nop()
 	gc := newBlobGC(wrapped, newMockBlobStore(), gcOpts(false), &log)
 
-	gc.reconcileChildren(context.Background(), "sp")
+	gc.reconcileChildren(context.Background(), "sp", &GCResult{})
 
 	cm, _, err := store.GetChildren("sp", "folder")
 	if err != nil {
@@ -1612,7 +1612,7 @@ func TestReconcileChildren_KeepsEntryMovedInDuringSweep(t *testing.T) {
 	log := zerolog.Nop()
 	gc := newBlobGC(wrapped, newMockBlobStore(), gcOpts(false), &log)
 
-	gc.reconcileChildren(context.Background(), "sp")
+	gc.reconcileChildren(context.Background(), "sp", &GCResult{})
 
 	cm, _, err := store.GetChildren("sp", "dir-b")
 	if err != nil {
@@ -1641,9 +1641,9 @@ func TestReconcileTrash_AgeGuardKeepsFreshEntries(t *testing.T) {
 	log := zerolog.Nop()
 	gc := newBlobGC(store, newMockBlobStore(), gcOpts(false), &log)
 
-	gc.reconcileTrash(context.Background(), "sp", time.Now().Add(-time.Hour))
+	gc.reconcileTrash(context.Background(), "sp", time.Now().Add(-time.Hour), &GCResult{})
 
-	if _, err := store.GetTrash("sp", "tk1"); err != nil {
+	if _, _, err := store.GetTrash("sp", "tk1"); err != nil {
 		t.Fatalf("fresh trash entry was removed by the sweep: %v", err)
 	}
 }
@@ -1690,9 +1690,9 @@ func TestReconcileTrash_KeepsEntryOfDeleteDuringSweep(t *testing.T) {
 	log := zerolog.Nop()
 	gc := newBlobGC(wrapped, newMockBlobStore(), gcOpts(false), &log)
 
-	gc.reconcileTrash(context.Background(), "sp", time.Now().Add(-time.Hour))
+	gc.reconcileTrash(context.Background(), "sp", time.Now().Add(-time.Hour), &GCResult{})
 
-	if _, err := store.GetTrash("sp", "tk-d"); err != nil {
+	if _, _, err := store.GetTrash("sp", "tk-d"); err != nil {
 		t.Fatalf("the trash entry of a delete racing the sweep was removed: %v", err)
 	}
 }
@@ -1785,17 +1785,57 @@ func TestReconcilers_HonorSweepFence(t *testing.T) {
 
 	fenced, cancel := context.WithCancel(context.Background())
 	cancel()
-	if n := gc.reconcileChildren(fenced, "sp"); n != 0 {
+	if n := gc.reconcileChildren(fenced, "sp", &GCResult{}); n != 0 {
 		t.Fatalf("reconcileChildren repaired %d entries after the fence", n)
 	}
-	if n := gc.reconcileTrash(fenced, "sp", time.Now().Add(-time.Hour)); n != 0 {
+	if n := gc.reconcileTrash(fenced, "sp", time.Now().Add(-time.Hour), &GCResult{}); n != 0 {
 		t.Fatalf("reconcileTrash repaired %d entries after the fence", n)
 	}
 	cm, _, _ := store.GetChildren("sp", "dir-f")
 	if _, ok := cm["gone.txt"]; !ok {
 		t.Fatal("a fenced reconciler still removed a children entry")
 	}
-	if _, err := store.GetTrash("sp", "tk-r"); err != nil {
+	if _, _, err := store.GetTrash("sp", "tk-r"); err != nil {
 		t.Fatal("a fenced reconciler still removed a trash entry")
+	}
+}
+
+// --- driver → GC wiring ---
+
+// wireGC must hand the driver's staged-body cache to the GC - the exact
+// instance, not a reconstruction - and the ghost reap through that wiring
+// must drop staged bodies. Unwired, ghost-reaped spaces leave their staged
+// bytes to the stream MaxAge.
+func TestWireGCHandsUploadCacheToGC(t *testing.T) {
+	store := newMockMetadataStore()
+	blob := newMockBlobStore()
+	log := zerolog.Nop()
+	rec := &dropRecordingCache{}
+	d := &kvfsDriver{store: store, blob: blob, opts: gcOpts(false), log: &log, uploadCache: rec}
+
+	d.wireGC()
+
+	if d.gc == nil {
+		t.Fatal("wireGC built no GC")
+	}
+	if cache, ok := d.gc.uploadCache.(*dropRecordingCache); !ok || cache != rec {
+		t.Fatalf("gc.uploadCache = %T, want the driver's own cache instance", d.gc.uploadCache)
+	}
+	if d.gcCancel == nil {
+		t.Fatal("wireGC left the Shutdown cancel unwired")
+	}
+	d.gcCancel()
+	if d.gc.baseCtx.Err() == nil {
+		t.Fatal("gcCancel did not cancel the GC's sweep root: Shutdown cannot abort an in-flight sweep")
+	}
+	if d.gc.reapSpace == nil {
+		t.Fatal("wireGC left reapSpace unwired")
+	}
+
+	store.uploads["ghost-sess"] = &UploadSession{ID: "ghost-sess", SpaceID: "ghost-sp"}
+	res := &GCResult{}
+	d.gc.reapGhostSpace(context.Background(), "ghost-sp", time.Now().Add(-time.Hour), res)
+	if got := rec.dropped(); len(got) != 1 || got[0] != "ghost-sess" {
+		t.Fatalf("ghost reap through the driver wiring dropped %v, want [ghost-sess]", got)
 	}
 }
