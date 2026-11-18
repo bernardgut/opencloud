@@ -151,6 +151,8 @@ func (m *manager) Handler(fs storage.FS) (http.Handler, error) {
 				w.WriteHeader(http.StatusInsufficientStorage)
 			case errtypes.PreconditionFailed, errtypes.Aborted, errtypes.AlreadyExists:
 				w.WriteHeader(http.StatusPreconditionFailed)
+			case errtypes.Locked:
+				w.WriteHeader(http.StatusLocked)
 			default:
 				sublog.Error().Err(v).Msg("error uploading file")
 				w.WriteHeader(http.StatusInternalServerError)
