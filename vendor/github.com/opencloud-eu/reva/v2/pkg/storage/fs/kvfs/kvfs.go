@@ -126,11 +126,36 @@ type kvfsDriver struct {
 	// (session + staged bytes must survive a failed commit) end-to-end.
 	// Nil in production.
 	commitFailHook func() error
+
+	// trashDeleteFailHook is a test seam: when non-nil, RestoreRecycleItem
+	// calls it right before the final entry delete and returns its error,
+	// which leaves the half-done shape (node linked, entry listed, size
+	// counted). Nil in production.
+	trashDeleteFailHook func() error
+
+	// moveLinkFailHook and moveRevertFailHook are test seams: when non-nil,
+	// Move's link write and its revert consult them and fail without writing.
+	// Nil in production.
+	moveLinkFailHook   func() error
+	moveRevertFailHook func() error
+
+	// versionPutHook is a test seam: when non-nil every version write attempt
+	// consults it first and takes its error as the attempt's outcome. Nil in
+	// production.
+	versionPutHook func() error
 }
 
 // defaultCommitFailHook seeds kvfsDriver.commitFailHook in New. Nil unless
 // a test harness sets it before driver construction.
 var defaultCommitFailHook func() error
+
+// defaultTrashDeleteFailHook seeds kvfsDriver.trashDeleteFailHook in New. Nil
+// unless a test harness sets it before driver construction.
+var defaultTrashDeleteFailHook func() error
+
+// defaultVersionPutHook seeds kvfsDriver.versionPutHook in New. Nil unless a
+// test harness sets it before driver construction.
+var defaultVersionPutHook func() error
 
 // New creates a new kvfs storage driver from the given config map.
 func New(m map[string]interface{}, stream events.Stream, log *zerolog.Logger) (storage.FS, error) {
@@ -221,18 +246,31 @@ func New(m map[string]interface{}, stream events.Stream, log *zerolog.Logger) (s
 	}
 
 	d := &kvfsDriver{
-		store:          store,
-		blob:           blob,
-		opts:           opts,
-		log:            log,
-		stream:         stream,
-		uploadCache:    uploadCache,
-		eventQueue:     make(chan eventJob, eventQueueSize),
-		eventStop:      make(chan struct{}),
-		commitFailHook: defaultCommitFailHook,
+		store:               store,
+		blob:                blob,
+		opts:                opts,
+		log:                 log,
+		stream:              stream,
+		uploadCache:         uploadCache,
+		eventQueue:          make(chan eventJob, eventQueueSize),
+		eventStop:           make(chan struct{}),
+		commitFailHook:      defaultCommitFailHook,
+		trashDeleteFailHook: defaultTrashDeleteFailHook,
+		moveLinkFailHook:    defaultMoveLinkFailHook,
+		moveRevertFailHook:  defaultMoveRevertFailHook,
+		versionPutHook:      defaultVersionPutHook,
+	}
+	if d.versionPutHook != nil {
+		log.Warn().Msg("kvfs: version-write test seam is active - version writes take the seam's outcome (testing only)")
+	}
+	if d.moveLinkFailHook != nil || d.moveRevertFailHook != nil {
+		log.Warn().Msg("kvfs: move test seams are active - Move will fail its link write or its revert (testing only)")
 	}
 	if d.commitFailHook != nil {
 		log.Warn().Msg("kvfs: commit-fail test seam is active - FinishUpload will synthesise commit failures (testing only)")
+	}
+	if d.trashDeleteFailHook != nil {
+		log.Warn().Msg("kvfs: trash-delete test seam is active - RestoreRecycleItem will fail its final entry delete (testing only)")
 	}
 	go d.eventPublisher()
 
@@ -298,6 +336,8 @@ func New(m map[string]interface{}, stream events.Stream, log *zerolog.Logger) (s
 			Str("interval", opts.GCInterval).
 			Str("min_age", opts.GCMinAge).
 			Str("upload_reap_interval", opts.GCUploadReapInterval).
+			Bool("orphan_reaper_live", opts.GCOrphanReaperLive).
+			Bool("orphan_version_reaper_live", opts.GCOrphanVersionReaperLive).
 			Bool("identity_reaping", d.gc.resolver != nil).
 			Msg("blob garbage collection enabled")
 	}
@@ -700,16 +740,20 @@ func (d *kvfsDriver) Delete(ctx context.Context, ref *provider.Reference) error 
 	commitCtx, cancel := d.commitPhase(ctx)
 	defer cancel()
 
-	// Write the trash entry first (intent record). If we crash after this
-	// but before removing from the parent, the node appears in both the tree
-	// and the trash - harmless and self-correcting on the next delete attempt.
+	// Write the trash entry first (intent record). Until the unlink below
+	// lands the node is in both the tree and the trash; the purge paths
+	// confirm liveness at the leader before destroying anything. The key is
+	// the node id, so a delete retried after a crash here overwrites its own
+	// entry instead of adding a second one that shares the blob.
+	deletedAt := time.Now()
 	trashEntry := &TrashEntry{
-		Key:          uuid.New().String(),
-		NodeID:       nodeID,
-		SpaceID:      spaceID,
-		OriginalPath: originalPath,
-		DeletionTime: time.Now().Unix(),
-		Node:         *node,
+		Key:            nodeID,
+		NodeID:         nodeID,
+		SpaceID:        spaceID,
+		OriginalPath:   originalPath,
+		DeletionTime:   deletedAt.Unix(),
+		DeletedAtNanos: deletedAt.UnixNano(),
+		Node:           *node,
 	}
 	if err := d.store.PutTrash(trashEntry); err != nil {
 		return err
@@ -728,6 +772,12 @@ func (d *kvfsDriver) Delete(ctx context.Context, ref *provider.Reference) error 
 	// For directories: keep nodes and children maps alive so that the entire
 	// subtree can be restored. The nodes are no longer reachable via the tree
 	// (removed from parent's children above) but remain in KV for restore/purge.
+	// The size subtracted is what the unlink detached: a folder's size is read
+	// inside the mark's CAS, so a commit that landed inside the delete's window
+	// is counted in and out with it; a failed mark reads it at the leader, the
+	// mark's last read (the initial read when the mark never read) standing in
+	// when that fails too. A restore adds it back.
+	subtract := node.Size
 	if node.Type != NodeTypeDir {
 		d.store.DeleteNode(spaceID, nodeID)
 	} else if err := d.putNodeWithCAS(spaceID, nodeID, func(n *NodeEntry) {
@@ -735,12 +785,16 @@ func (d *kvfsDriver) Delete(ctx context.Context, ref *provider.Reference) error 
 		if n.ParentID == node.ParentID && n.Name == node.Name {
 			n.Trashed = true
 		}
+		subtract = n.Size
 	}); err != nil {
 		d.log.Warn().Err(err).Str("space_id", spaceID).Str("node_id", nodeID).Msg("Delete: failed to mark the trashed directory, it stays a write target by id")
+		if leader, found, lerr := d.store.GetNodeAuthoritative(spaceID, nodeID); lerr == nil && found {
+			subtract = leader.Size
+		}
 	}
 
 	// Propagate size decrease + MTime/ETag to all ancestors.
-	d.propagateTreeSize(commitCtx, spaceID, node.ParentID, -node.Size)
+	d.propagateTreeSize(commitCtx, spaceID, node.ParentID, -subtract)
 
 	return nil
 }

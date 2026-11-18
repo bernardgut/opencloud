@@ -64,9 +64,48 @@ func findMetric(mf *dto.MetricFamily, labels map[string]string) *dto.Metric {
 	return nil
 }
 
-func TestMetricsRegistration(t *testing.T) {
-	metrics := gatherKVFSMetrics(t)
+// forceInitLabelledSeries makes one series of every labelled metric exist.
+// A vec appears in Gather only once a label combination was observed; the
+// driver pre-initialises its series per instance, and no metrics test
+// builds one.
+func forceInitLabelledSeries() {
+	CASRetries.WithLabelValues("upload")
+	CASExhausted.WithLabelValues("upload")
+	CASConflicts.WithLabelValues("nodes")
+	KVOperationDuration.WithLabelValues("nodes", "get")
+	BlobOperationDuration.WithLabelValues("upload")
+	UploadInFlight.WithLabelValues("simple")
+	MaxCASRetriesGauge.WithLabelValues("oc")
+	MaxDeleteDepthGauge.WithLabelValues("oc")
+	KVAuthoritativeReads.WithLabelValues("t-children", "confirmed_absent")
+	KVAuthoritativeReadDuration.WithLabelValues("t-children")
+	KVAuthoritativeReadBytes.WithLabelValues("t-children")
+	AuthoritativeReadTimeoutGauge.WithLabelValues("oc")
+	ListingEntriesAfterMarker.WithLabelValues("t-nodes")
+	ListingFollowerBehind.WithLabelValues("t-nodes")
+	ListingTimeoutGauge.WithLabelValues("oc")
+	UploadsUndecodableSkipped.WithLabelValues("t-uploads")
+	MultipartAbortFailures.WithLabelValues("space-teardown")
+	GCCandidatesKept.WithLabelValues("oc", "rebuild-caught")
+	EnsureReplicasFailures.WithLabelValues("t-nodes")
+	TUSCommitFailures.WithLabelValues("store")
+	TUSDiscardFailures.WithLabelValues("store")
+	TrashPurgeSkipped.WithLabelValues("live-linked-young")
+	GCChildrenKept.WithLabelValues("oc", "unlinked-elsewhere")
+	GCOrphanNodes.WithLabelValues("oc", "first_seen")
+	GCOrphanVersions.WithLabelValues("oc", "would_delete")
+	UploadCommitRefused.WithLabelValues("parent_trashed", "tus")
+	VersionWriteRefusals.WithLabelValues("overwrite", "snapshot-failed")
+	VersionEntriesWritten.WithLabelValues("overwrite")
+	VersionWriteRetries.WithLabelValues("overwrite")
+	GCUploadReapRuns.WithLabelValues("oc", "ok")
+	GCReferenceRebuilds.WithLabelValues("oc", "empty")
+	GCVerdictWindow.WithLabelValues("oc")
+	GCVerdictGap.WithLabelValues("oc")
+	UploadCacheStreamReconcileFailures.WithLabelValues("oc-uploads-stream")
+}
 
+func TestMetricsRegistration(t *testing.T) {
 	expected := []string{
 		"kvfs_cas_retries_total",
 		"kvfs_cas_exhausted_total",
@@ -95,39 +134,27 @@ func TestMetricsRegistration(t *testing.T) {
 		"kvfs_gc_upload_reap_runs_total",
 		"kvfs_kv_ensure_replicas_failures_total",
 		"kvfs_gc_run_blobs_scanned_total",
+		"kvfs_tus_commit_failures_total",
+		"kvfs_tus_discard_failures_total",
+		"kvfs_trash_purge_skipped_total",
+		"kvfs_gc_trash_deduped_total",
+		"kvfs_gc_children_kept_total",
+		"kvfs_move_link_confirm_failures_total",
+		"kvfs_move_size_delta_skipped_total",
+		"kvfs_gc_orphan_nodes_total",
+		"kvfs_gc_orphan_versions_total",
+		"kvfs_upload_commit_refused_total",
+		"kvfs_version_write_refusals_total",
+		"kvfs_version_entries_written_total",
+		"kvfs_version_write_retries_total",
+		"kvfs_gc_reference_rebuilds_total",
+		"kvfs_gc_verdict_window_seconds",
+		"kvfs_gc_verdict_gap_seconds",
+		"kvfs_upload_cache_stream_reconcile_failures_total",
 	}
 
-	// promauto registers metrics at init time, but counter/gauge/histogram vecs
-	// only appear in Gather() after at least one label combination is observed.
-	// Force-initialize all label combinations so they appear.
-	CASRetries.WithLabelValues("upload")
-	CASExhausted.WithLabelValues("upload")
-	CASConflicts.WithLabelValues("nodes")
-	KVOperationDuration.WithLabelValues("nodes", "get")
-	BlobOperationDuration.WithLabelValues("upload")
-	UploadInFlight.WithLabelValues("simple")
-	MaxCASRetriesGauge.WithLabelValues("oc")
-	MaxDeleteDepthGauge.WithLabelValues("oc")
-	TreeSizeDrift.Inc()
-	GCChildrenReconciled.Inc()
-	GCTrashReconciled.Inc()
-	KVAuthoritativeReads.WithLabelValues("t-children", "confirmed_absent")
-	KVAuthoritativeReadDuration.WithLabelValues("t-children")
-	KVAuthoritativeReadBytes.WithLabelValues("t-children")
-	AuthoritativeReadTimeoutGauge.WithLabelValues("oc")
-	ListingEntriesAfterMarker.WithLabelValues("t-nodes")
-	ListingFollowerBehind.WithLabelValues("t-nodes")
-	ListingTimeoutGauge.WithLabelValues("oc")
-	UploadsUndecodableSkipped.WithLabelValues("t-uploads")
-	MultipartAbortFailures.WithLabelValues("space-teardown")
-	GCRootlessSpaces.Add(0)
-	GCRootlessSpacesRepaired.Add(0)
-	GCUploadSessionsAbandoned.Add(0)
-	GCCandidatesKept.WithLabelValues("oc", "rebuild-caught")
-	EnsureReplicasFailures.WithLabelValues("t-nodes")
-	GCRunBlobsScanned.Add(0)
-
-	metrics = gatherKVFSMetrics(t)
+	forceInitLabelledSeries()
+	metrics := gatherKVFSMetrics(t)
 
 	for _, name := range expected {
 		if _, ok := metrics[name]; !ok {
@@ -346,10 +373,11 @@ func TestMetricDescriptions(t *testing.T) {
 		{"kvfs_tree_size_drift_total", "Total number of ancestor CAS failures during tree-size propagation"},
 		{"kvfs_gc_children_reconciled_total", "Total number of stale oc-children entries removed by the GC reconciler"},
 		{"kvfs_gc_trash_reconciled_total", "Total number of stale oc-trash entries removed by the GC consistency sweep"},
-		{"kvfs_kv_authoritative_reads_total", "Authoritative leader reads confirming a direct-read miss, by bucket and outcome (lag_caught, confirmed_absent, error)."},
+		{"kvfs_kv_authoritative_reads_total", "Authoritative leader reads confirming a direct-read miss, by bucket and outcome (lag_caught, confirmed_absent, error, verified)."},
 		{"kvfs_kv_authoritative_read_duration_seconds", "Duration of authoritative leader reads in seconds, by bucket."},
 		{"kvfs_kv_authoritative_read_bytes_total", "Value bytes fetched by authoritative leader reads, by bucket."},
 		{"kvfs_authoritative_read_timeout_seconds", "Effective authoritative leader-read timeout per kvfs instance (labeled by bucket prefix)"},
+		{"kvfs_kv_listing_follower_behind_total", "Listings whose consumer reported nothing pending below the leader's last subset sequence, by bucket."},
 		{"kvfs_kv_listing_entries_after_marker_total", "Entries consumed after the count-based end marker, by bucket."},
 		{"kvfs_listing_timeout_seconds", "Effective KV listing drain timeout per kvfs instance (labeled by bucket prefix)"},
 		{"kvfs_gc_delete_candidates_kept_total", "GC delete candidates kept by the write-stability gate, by bucket prefix and reason (rebuild-caught, write-conflict-deferred)."},
@@ -361,8 +389,26 @@ func TestMetricDescriptions(t *testing.T) {
 		{"kvfs_gc_upload_reap_runs_total", "Upload reap ticks per kvfs instance, by bucket prefix and outcome (ok, lock_held, error)."},
 		{"kvfs_kv_ensure_replicas_failures_total", "KV bucket replica upgrades that failed at driver start, by bucket."},
 		{"kvfs_gc_run_blobs_scanned_total", "S3 blobs scanned by garbage collection, added per completed run."},
+		{"kvfs_tus_commit_failures_total", "TUS commits that failed and discarded their session, by class (blob_upload, staging, legacy, cas_exhausted, quota, store, snapshot, other)."},
+		{"kvfs_tus_discard_failures_total", "Failed TUS commits whose session discard failed too, by class (the commit classes plus locked, precondition, not_found, permission)."},
+		{"kvfs_trash_purge_skipped_total", "Purge and empty-recycle items left undestroyed after the claim, by reason (live-linked-stale, live-linked-young, leader-error, child-reparented, re-trashed, restore-in-flight)."},
+		{"kvfs_gc_trash_deduped_total", "Redundant oc-trash entries sharing a node id removed by the GC consistency sweep"},
+		{"kvfs_gc_children_kept_total", "Children entries the GC reconciler kept instead of removing, by bucket prefix and reason (unlinked-elsewhere, duplicate-unmatched)."},
+		{"kvfs_move_link_confirm_failures_total", "Moves refused because the leader read confirming the origin listing failed"},
+		{"kvfs_move_size_delta_skipped_total", "Moves whose origin listing the leader does not hold; the size delta was not moved"},
+		{"kvfs_gc_orphan_nodes_total", "Live nodes no children map lists, found by the GC orphan reaper, by bucket prefix and action (first_seen, would_relink, relinked, name_taken, in_trash, blob_missing)."},
+		{"kvfs_gc_orphan_versions_total", "Version entries whose node is gone, found by the GC orphan-version reaper, by bucket prefix and action (would_delete, deleted, spared)."},
+		{"kvfs_upload_commit_refused_total", "Commits refused before the link because the parent folder is trashed or missing, by reason (parent_trashed, parent_missing) and protocol (tus, simple)."},
+		{"kvfs_version_write_refusals_total", "Writes refused around a version entry, by operation (overwrite, restore) and reason (snapshot-failed, entry-gone, copy-failed)."},
+		{"kvfs_version_entries_written_total", "Version entries written to keep replaced content, by operation (overwrite, restore)."},
+		{"kvfs_version_write_retries_total", "Version writes retried after a lost answer or a leaderless stream, by operation (overwrite, restore)."},
+		{"kvfs_gc_reference_rebuilds_total", "Reference-set rebuilds of the GC write-stability gate, by bucket prefix and outcome (rescued, empty)."},
+		{"kvfs_gc_verdict_window_seconds", "Seconds from the first to the last reference-sequence capture of a space's blob verdict, by bucket prefix."},
+		{"kvfs_gc_verdict_gap_seconds", "Seconds between the nodes listing and the trash listing of one reference-set build, by bucket prefix."},
+		{"kvfs_upload_cache_stream_reconcile_failures_total", "Upload staging stream config reconciles that failed at the cache's start, by stream; the existing config stays in force."},
 	}
 
+	forceInitLabelledSeries()
 	metrics := gatherKVFSMetrics(t)
 	for _, tt := range tests {
 		mf, ok := metrics[tt.name]
@@ -377,6 +423,7 @@ func TestMetricDescriptions(t *testing.T) {
 }
 
 func TestMetricTypes(t *testing.T) {
+	forceInitLabelledSeries()
 	metrics := gatherKVFSMetrics(t)
 
 	counterMetrics := []string{
@@ -388,6 +435,8 @@ func TestMetricTypes(t *testing.T) {
 		"kvfs_gc_trash_reconciled_total",
 		"kvfs_kv_authoritative_read_bytes_total",
 		"kvfs_kv_listing_entries_after_marker_total",
+		"kvfs_kv_listing_follower_behind_total",
+		"kvfs_kv_authoritative_reads_total",
 		"kvfs_gc_delete_candidates_kept_total",
 		"kvfs_kv_uploads_undecodable_skipped_total",
 		"kvfs_multipart_abort_failures_total",
@@ -397,6 +446,21 @@ func TestMetricTypes(t *testing.T) {
 		"kvfs_gc_upload_reap_runs_total",
 		"kvfs_kv_ensure_replicas_failures_total",
 		"kvfs_gc_run_blobs_scanned_total",
+		"kvfs_tus_commit_failures_total",
+		"kvfs_tus_discard_failures_total",
+		"kvfs_trash_purge_skipped_total",
+		"kvfs_gc_trash_deduped_total",
+		"kvfs_gc_children_kept_total",
+		"kvfs_move_link_confirm_failures_total",
+		"kvfs_move_size_delta_skipped_total",
+		"kvfs_gc_orphan_nodes_total",
+		"kvfs_gc_orphan_versions_total",
+		"kvfs_upload_commit_refused_total",
+		"kvfs_version_write_refusals_total",
+		"kvfs_version_entries_written_total",
+		"kvfs_version_write_retries_total",
+		"kvfs_gc_reference_rebuilds_total",
+		"kvfs_upload_cache_stream_reconcile_failures_total",
 	}
 	for _, name := range counterMetrics {
 		mf, ok := metrics[name]
@@ -412,6 +476,9 @@ func TestMetricTypes(t *testing.T) {
 	histogramMetrics := []string{
 		"kvfs_kv_operation_duration_seconds",
 		"kvfs_blob_operation_duration_seconds",
+		"kvfs_kv_authoritative_read_duration_seconds",
+		"kvfs_gc_verdict_window_seconds",
+		"kvfs_gc_verdict_gap_seconds",
 	}
 	for _, name := range histogramMetrics {
 		mf, ok := metrics[name]
@@ -429,6 +496,7 @@ func TestMetricTypes(t *testing.T) {
 		"kvfs_max_cas_retries",
 		"kvfs_max_delete_depth",
 		"kvfs_listing_timeout_seconds",
+		"kvfs_authoritative_read_timeout_seconds",
 	}
 	for _, name := range gaugeMetrics {
 		mf, ok := metrics[name]

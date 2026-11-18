@@ -259,6 +259,23 @@ func assertHeadBlob(t *testing.T, store *mockMetadataStore, spaceID, nodeID, wan
 	}
 }
 
+// assertHeadContent checks that the head holds want through a blob of its own.
+func assertHeadContent(t *testing.T, d *kvfsDriver, store *mockMetadataStore, spaceID, nodeID, want string) {
+	t.Helper()
+	head, _, err := store.GetNode(spaceID, nodeID)
+	if err != nil {
+		t.Errorf("%s/%s: %v", spaceID, nodeID, err)
+		return
+	}
+	blob := d.blob.(*mockBlobStore)
+	blob.mu.Lock()
+	got, ok := blob.blobs[BlobKey(spaceID, head.BlobID)]
+	blob.mu.Unlock()
+	if !ok || string(got) != want {
+		t.Errorf("%s/%s head blob %q holds %q (present %v), want %q", spaceID, nodeID, head.BlobID, got, ok, want)
+	}
+}
+
 // The key names the version's node and the reference only its space, as in decomposedfs; the
 // web restores through the parent folder's id.
 func TestRevisionKey_NodeComesFromTheKey(t *testing.T) {
@@ -301,7 +318,7 @@ func TestRevisionKey_NodeComesFromTheKey(t *testing.T) {
 	if err := d.RestoreRevision(ctx, s1Ref("root"), "f2.REV.v2"); err != nil {
 		t.Fatalf("RestoreRevision(root, f2.REV.v2): %v", err)
 	}
-	assertHeadBlob(t, store, "s1", "f2", "v2-blob")
+	assertHeadContent(t, d, store, "s1", "f2", "v2")
 	assertHeadBlob(t, store, "s1", "f1", "old-blob")
 
 	if _, err := d.GetMD(ctx, revisionRef("f2.REV.v1"), nil, nil); !isNotFound(err) {
@@ -349,6 +366,7 @@ func TestRestoreRevision_GranteeIsAuthorizedOnTheKeysNode(t *testing.T) {
 		store.childRevs["s1.dF"] = 1
 		store.versions = append(store.versions,
 			&VersionEntry{Key: "v3", NodeID: "f3", SpaceID: "s1", BlobID: "v3-blob", Size: 2, MTime: 500, ETag: "v3-etag"})
+		d.blob.(*mockBlobStore).blobs[BlobKey("s1", "v3-blob")] = []byte("v3")
 		grant(store, "dF", &provider.ResourcePermissions{
 			Stat: true, ListContainer: true, InitiateFileDownload: true, InitiateFileUpload: true,
 			ListFileVersions: true, RestoreFileVersion: true,
@@ -362,7 +380,7 @@ func TestRestoreRevision_GranteeIsAuthorizedOnTheKeysNode(t *testing.T) {
 		if err := d.RestoreRevision(bob, s1Ref("dF"), "f3.REV.v3"); err != nil {
 			t.Fatalf("RestoreRevision(F, f3.REV.v3): %v", err)
 		}
-		assertHeadBlob(t, store, "s1", "f3", "v3-blob")
+		assertHeadContent(t, d, store, "s1", "f3", "v3")
 	})
 	t.Run("sibling outside F", func(t *testing.T) {
 		d, store := setup(t)
@@ -498,6 +516,7 @@ func TestRestoreRevision_AcceptsBothKeyForms_DriverSilent(t *testing.T) {
 				Key: "ver-key-1", NodeID: "file-1", SpaceID: "space-1",
 				BlobID: "ver-blob-1", BlobSize: 50, Size: 50, MTime: 500, ETag: "ver-etag",
 			})
+			blob.blobs[BlobKey("space-1", "ver-blob-1")] = []byte(strings.Repeat("v", 50))
 			ref := &provider.Reference{ResourceId: &provider.ResourceId{SpaceId: "space-1", OpaqueId: "file-1"}}
 
 			if err := d.RestoreRevision(eventTestContext(), ref, key); err != nil {

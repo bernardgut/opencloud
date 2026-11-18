@@ -341,7 +341,7 @@ func (s *svc) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			}
 		}
 
-		httpReq, err := rhttp.NewRequest(ctx, http.MethodPut, ep, r.Body)
+		httpReq, err := rhttp.NewRequest(ctx, http.MethodPut, s.internalEP(ep), r.Body)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return

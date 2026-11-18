@@ -131,14 +131,32 @@ func (c *trashDeleteRaceStore) DeleteTrash(spaceID, key string, expectedRev uint
 	return c.MetadataStore.DeleteTrash(spaceID, key, expectedRev)
 }
 
-// A restore that loses the trash entry's revision steps back: the parent no
-// longer names the node and the node write is undone.
+// purgeUnderRestoreStore scripts a purge that marked the record and destroyed
+// the item between the restore's link and its entry delete: the blob and the
+// record are gone when the conditioned delete loses the entry's revision.
+type purgeUnderRestoreStore struct {
+	MetadataStore
+	blob    *mockBlobStore
+	blobKey string
+}
+
+func (c *purgeUnderRestoreStore) DeleteTrash(spaceID, key string, expectedRev uint64) error {
+	c.blob.mu.Lock()
+	delete(c.blob.blobs, c.blobKey)
+	c.blob.mu.Unlock()
+	_ = c.MetadataStore.DeleteNode(spaceID, "f1")
+	return ErrCASConflict
+}
+
+// A restore that loses the trash entry's revision to a purge that destroyed
+// the item takes its name back: the parent no longer names the node and
+// nothing of the node is left.
 func TestRestoreRecycleItem_TrashConflictUndoesTheLink(t *testing.T) {
 	store := newMockMetadataStore()
 	blob := newMockBlobStore()
-	ref, _ := trashedFileFixture(store, blob)
+	ref, blobKey := trashedFileFixture(store, blob)
 	d := testDriver(t, store, blob)
-	d.store = &trashDeleteRaceStore{MetadataStore: store, deleteErr: ErrCASConflict}
+	d.store = &purgeUnderRestoreStore{MetadataStore: store, blob: blob, blobKey: blobKey}
 
 	if err := d.RestoreRecycleItem(testContext(), ref, "t1", "", nil); err == nil {
 		t.Fatal("RestoreRecycleItem succeeded although a purge claimed the entry underneath it")
@@ -157,9 +175,9 @@ func TestRestoreRecycleItem_TrashConflictUndoesTheLink(t *testing.T) {
 func TestRestoreRecycleItem_ConflictReturnsBareNotFound(t *testing.T) {
 	store := newMockMetadataStore()
 	blob := newMockBlobStore()
-	ref, _ := trashedFileFixture(store, blob)
+	ref, blobKey := trashedFileFixture(store, blob)
 	d := testDriver(t, store, blob)
-	d.store = &trashDeleteRaceStore{MetadataStore: store, deleteErr: ErrCASConflict}
+	d.store = &purgeUnderRestoreStore{MetadataStore: store, blob: blob, blobKey: blobKey}
 
 	err := d.RestoreRecycleItem(testContext(), ref, "t1", "", nil)
 	if _, ok := err.(errtypes.NotFound); !ok {
@@ -219,8 +237,9 @@ func hasBlob(blob *mockBlobStore, key string) bool {
 
 // The restore has read the entry and is about to write the node when a purge,
 // through a second driver on the same store, claims the entry and destroys the
-// blob. The restore's delete then loses the revision: it steps back and reports
-// the item gone, so the file is never linked without its content.
+// blob. The restore's delete then loses the revision, and the leader shows the
+// restore's own record linked but the blob gone: it takes the name back and
+// reports the item gone, so the file is never linked without its content.
 func TestRestoreRecycleItem_LosesToConcurrentPurge_RealStore(t *testing.T) {
 	for _, mode := range []string{"PurgeRecycleItem", "EmptyRecycle"} {
 		t.Run(mode, func(t *testing.T) {

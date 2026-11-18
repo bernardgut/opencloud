@@ -247,6 +247,10 @@ type KVFSDriver struct {
 	// or a failing multipart abort surfaces within the hour, not the day.
 	GCUploadReapInterval string `yaml:"gc_upload_reap_interval" env:"STORAGE_USERS_KVFS_GC_UPLOAD_REAP_INTERVAL" desc:"Interval between upload session reap ticks, which compact the uploads bucket and reap expired sessions between GC cycles. 0 disables the ticker. Default: 1h." introductionVersion:"%%NEXT%%"`
 
+	// Orphan reapers start in dry-run; true switches their writes on.
+	GCOrphanReaperLive        bool `yaml:"gc_orphan_reaper_live" env:"STORAGE_USERS_KVFS_GC_ORPHAN_REAPER_LIVE" desc:"Let the GC re-link live files and folders that no folder lists under their own parent. False (default) only counts and logs what it would re-link." introductionVersion:"%%NEXT%%"`
+	GCOrphanVersionReaperLive bool `yaml:"gc_orphan_version_reaper_live" env:"STORAGE_USERS_KVFS_GC_ORPHAN_VERSION_REAPER_LIVE" desc:"Let the GC delete file versions whose file is gone and not in the trash. False (default) only counts and logs what it would delete." introductionVersion:"%%NEXT%%"`
+
 	// MaxCASRetries bounds every CAS retry loop in the driver; tune up on contended workloads.
 	MaxCASRetries int `yaml:"max_cas_retries" env:"STORAGE_USERS_KVFS_MAX_CAS_RETRIES" desc:"Maximum CAS retry attempts per write. Tune up on contended hot-parent workloads. Default: 100." introductionVersion:"1.0.0"`
 

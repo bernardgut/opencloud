@@ -75,6 +75,16 @@ type NodeEntry struct {
 
 	// Trashed marks a directory in the trash; its subtree stays in KV only for a restore.
 	Trashed bool `msgpack:"trash,omitempty"`
+
+	// Purging marks a record whose destruction by a purge has begun: a restore refuses it,
+	// the purge removes the record last.
+	Purging bool `msgpack:"purge,omitempty"`
+	// PurgeToken names the purge that holds the mark: a later purge re-marks with its own, and a
+	// revert acts on its own mark only.
+	PurgeToken string `msgpack:"ptk,omitempty"`
+	// PurgeCreated marks a record a purge created for an item whose record was gone: a revert
+	// removes it instead of un-marking it, whichever purge holds the mark by then.
+	PurgeCreated bool `msgpack:"pcr,omitempty"`
 }
 
 // GrantEntry represents an ACL grant stored inline in a node.
@@ -116,6 +126,8 @@ type TrashEntry struct {
 	SpaceID      string `msgpack:"sid"`
 	OriginalPath string `msgpack:"op"` // original path in the tree
 	DeletionTime int64  `msgpack:"dt"` // unix timestamp
+	// DeletedAtNanos tells two deletes of one node within one second apart (0 on older entries).
+	DeletedAtNanos int64 `msgpack:"dtn,omitempty"`
 
 	// Snapshot of the node at deletion time
 	Node NodeEntry `msgpack:"node"`

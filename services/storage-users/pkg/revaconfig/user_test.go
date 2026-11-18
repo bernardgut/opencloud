@@ -46,3 +46,20 @@ func TestWithoutGC_DisablesLoopAndStartSweep(t *testing.T) {
 		t.Fatalf("gc_interval = %v, want the configured 6h untouched", got["gc_interval"])
 	}
 }
+
+// The orphan reapers' live switches reach the kvfs map as configured, and
+// WithoutGC leaves them alone.
+func TestKVFS_OrphanReaperKeysFollowTheConfig(t *testing.T) {
+	cfg := kvfsTestConfig()
+	cfg.Drivers.KVFS.GCOrphanReaperLive = true
+	cfg.Drivers.KVFS.GCOrphanVersionReaperLive = true
+
+	m := KVFS(cfg)
+	if m["gc_orphan_reaper_live"] != true || m["gc_orphan_version_reaper_live"] != true {
+		t.Fatalf("kvfs map: reaper_live=%v version_reaper_live=%v, want true true", m["gc_orphan_reaper_live"], m["gc_orphan_version_reaper_live"])
+	}
+	w := WithoutGC(m)
+	if w["gc_orphan_reaper_live"] != true || w["gc_orphan_version_reaper_live"] != true {
+		t.Fatalf("WithoutGC changed the reaper switches: %v %v", w["gc_orphan_reaper_live"], w["gc_orphan_version_reaper_live"])
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -355,6 +356,7 @@ func TestRestoreRevision_DriverStaysSilent(t *testing.T) {
 		ETag:     "ver-etag",
 	}
 	store.versions = append(store.versions, ver)
+	blob.blobs[BlobKey("space-1", "ver-blob-1")] = []byte(strings.Repeat("v", 50))
 
 	ctx := eventTestContext()
 	ref := &provider.Reference{

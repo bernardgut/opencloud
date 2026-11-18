@@ -50,8 +50,10 @@ type commitFileParams struct {
 	ClientMTime string // the client's modification time, as parseClientMTime reads it
 	LockID      string // the lock id an overwrite must present
 
-	// RequireSnapshot refuses the commit when the replaced content cannot be kept as a version.
-	RequireSnapshot bool
+	// Protocol names the upload path (tus or simple) and SessionID the session a refusal is
+	// attributed to.
+	Protocol  string
+	SessionID string
 }
 
 // emptyChecksum is the SHA-1 of no bytes.
@@ -72,8 +74,9 @@ func (d *kvfsDriver) reapTUSSibling(sessionID string) {
 	UploadInFlight.WithLabelValues("tus").Dec()
 }
 
-// commitEmpty commits an empty file at the upload target. It requires the snapshot: an empty
-// save is the one an editor sends by mistake, so the replaced content must stay restorable.
+// commitEmpty commits an empty file at the upload target. An empty save is the one an editor
+// sends by mistake, so the replaced content must stay restorable; the refusal is the shared
+// write rule.
 func (d *kvfsDriver) commitEmpty(ctx context.Context, t *uploadTarget, params simpleUploadParams) error {
 	u, err := requireUser(ctx)
 	if err != nil {
@@ -82,16 +85,17 @@ func (d *kvfsDriver) commitEmpty(ctx context.Context, t *uploadTarget, params si
 	commitCtx, cancel := d.commitPhase(ctx)
 	defer cancel()
 	nodeID, err := d.commitFileNode(commitCtx, commitFileParams{
-		SpaceID:         t.spaceID,
-		ParentID:        t.parent.ID,
-		Name:            t.name,
-		Checksum:        emptyChecksum,
-		MimeType:        mime.Detect(false, t.name),
-		IfMatchEtag:     params.IfMatch,
-		OwnerID:         u.Id.OpaqueId,
-		ClientMTime:     params.MTime,
-		LockID:          params.LockID,
-		RequireSnapshot: true,
+		SpaceID:     t.spaceID,
+		ParentID:    t.parent.ID,
+		Name:        t.name,
+		Checksum:    emptyChecksum,
+		MimeType:    mime.Detect(false, t.name),
+		IfMatchEtag: params.IfMatch,
+		OwnerID:     u.Id.OpaqueId,
+		ClientMTime: params.MTime,
+		LockID:      params.LockID,
+		Protocol:    "simple",
+		SessionID:   params.TUSSibling,
 	})
 	if err != nil {
 		return err
@@ -229,21 +233,28 @@ func (d *kvfsDriver) Upload(ctx context.Context, req storage.UploadRequest, uff 
 		OwnerID:     u.Id.OpaqueId,
 		ClientMTime: params.MTime,
 		LockID:      lockID,
+		Protocol:    "simple",
+		SessionID:   params.TUSSibling,
 	})
 	if err != nil {
-		// Rollback the blob so we don't leave an orphan in S3. Use
-		// commitCtx so this cleanup isn't itself short-circuited by a
-		// canceled request ctx.
-		if delErr := d.blob.Delete(commitCtx, BlobKey(spaceID, blobID)); delErr != nil {
-			d.log.Warn().Err(delErr).Str("blob_id", blobID).Msg("Upload: rollback blob delete failed - leaving for GC")
+		// Roll the blob back so no orphan is left in S3, except after a store
+		// error: its write may still land and name the blob, so it stays for
+		// the sweep. The commit context keeps the cleanup from a cancelled
+		// request.
+		if _, _, _, keepBlob := classifyCommit(err); !keepBlob {
+			if delErr := d.blob.Delete(commitCtx, BlobKey(spaceID, blobID)); delErr != nil {
+				d.log.Warn().Err(delErr).Str("blob_id", blobID).Msg("Upload: rollback blob delete failed - leaving for GC")
+			}
 		}
 		// Final refusals reap the sibling; transient failures keep it for
 		// the client's retry. Aborted covers If-Match losers and lock-id
-		// refusals; PreconditionFailed covers a folder target. A Locked
-		// refusal keeps the sibling for the client's unlocked retry.
+		// refusals; PreconditionFailed covers a folder target; NotFound a
+		// parent trashed or gone. A Locked refusal keeps the sibling for the
+		// client's unlocked retry.
 		var aborted errtypes.Aborted
 		var precond errtypes.PreconditionFailed
-		if stderrors.As(err, &aborted) || stderrors.As(err, &precond) {
+		var notFound errtypes.NotFound
+		if stderrors.As(err, &aborted) || stderrors.As(err, &precond) || stderrors.As(err, &notFound) {
 			d.reapTUSSibling(params.TUSSibling)
 		}
 		return nil, err
@@ -293,6 +304,9 @@ func (d *kvfsDriver) commitFileNode(ctx context.Context, p commitFileParams) (st
 	// The overwrite path CAS-updates the specific existing node; the create
 	// path delegates the children-map CAS to applyChildIntent.
 
+	if err := d.refuseLateCommit(p.SpaceID, p.ParentID, p.Protocol, p.SessionID); err != nil {
+		return "", err
+	}
 	children, _, err := d.store.GetChildren(p.SpaceID, p.ParentID)
 	if err != nil {
 		return "", err
@@ -321,14 +335,21 @@ func (d *kvfsDriver) commitFileNode(ctx context.Context, p commitFileParams) (st
 		return d.store.PutNode(node, 0)
 	}); err != nil {
 		if err == ErrCASConflict {
-			return "", errors.New("kvfs: file commit failed after max CAS retries")
+			return "", commitError{class: classCASExhausted, err: errors.New("kvfs: file commit failed after max CAS retries")}
+		}
+		// The write's answer was lost: the blob stays for the sweep (the write may still
+		// land), the node it landed goes, best effort; a late landing is the reaper's.
+		if delErr := d.store.DeleteNode(p.SpaceID, nodeID); delErr != nil {
+			d.log.Warn().Err(delErr).Str("space_id", p.SpaceID).Str("node_id", nodeID).Msg("commitFileNode: could not remove the node of a failed create")
 		}
 		return "", err
 	}
 
 	if _, err := d.applyChildIntent(p.SpaceID, p.ParentID, map[string]string{p.Name: nodeID}, nil); err != nil {
 		// The allocated node never joined the listing; remove it before deciding the outcome.
+		nodeKept := false
 		if delErr := d.store.DeleteNode(p.SpaceID, nodeID); delErr != nil {
+			nodeKept = true
 			d.log.Warn().Err(delErr).
 				Str("space_id", p.SpaceID).Str("node_id", nodeID).
 				Msg("commitFileNode: failed to delete the unlinked node; nothing collects it")
@@ -356,8 +377,16 @@ func (d *kvfsDriver) commitFileNode(ctx context.Context, p commitFileParams) (st
 			}
 			return id, nil
 		}
-		CASExhausted.WithLabelValues("upload").Inc()
-		return "", err
+		if err == errChildIntentExhausted {
+			CASExhausted.WithLabelValues("upload").Inc()
+			return "", commitError{class: classCASExhausted, err: err}
+		}
+		if !isStoreFault(err) {
+			return "", err
+		}
+		// A store fault on the link: the blob is referenced only while the
+		// unlinked node could not be removed.
+		return "", commitError{class: classStore, err: err, keepBlob: nodeKept}
 	}
 
 	// propagateTreeSize covers the parent and all ancestors.
@@ -366,9 +395,9 @@ func (d *kvfsDriver) commitFileNode(ctx context.Context, p commitFileParams) (st
 }
 
 // overwriteFileNode commits new content onto the existing node existingID:
-// the replaced head is kept as a version (RequireSnapshot refuses the commit
-// when that fails), the node is CAS-updated in place and the size delta
-// propagates to the ancestors. Reached from the children probe and from the
+// the replaced head is kept as a version (a failed snapshot refuses the
+// commit, see putVersion), the node is CAS-updated in place and the size
+// delta propagates to the ancestors. Reached from the children probe and from the
 // create path's collision reroute; it never falls back to the create path.
 func (d *kvfsDriver) overwriteFileNode(ctx context.Context, p commitFileParams, existingID string, now, mtime int64) (string, error) {
 	// Idempotency guard: when a prior FinishUpload committed but the
@@ -419,25 +448,10 @@ func (d *kvfsDriver) overwriteFileNode(ctx context.Context, p commitFileParams, 
 		}
 
 		if !d.opts.DisableVersioning && existingNode.BlobID != "" && existingNode.BlobID != metBlob {
-			version := &VersionEntry{
-				Key:      uuid.New().String(),
-				NodeID:   existingID,
-				SpaceID:  p.SpaceID,
-				BlobID:   existingNode.BlobID,
-				BlobSize: existingNode.BlobSize,
-				MTime:    existingNode.MTime,
-				ETag:     existingNode.ETag,
-				Size:     existingNode.Size,
-				Checksum: existingNode.Checksum,
-
-				// Taken after reading the head, so it sorts after the version the head's writer kept.
-				SnapshotTime: time.Now().UnixNano(),
-			}
-			if err := d.store.PutVersion(version); err != nil {
-				if p.RequireSnapshot {
-					return errors.Wrap(err, "kvfs: failed to keep the replaced content as a version")
-				}
-				d.log.Warn().Err(err).Str("node_id", existingID).Msg("failed to create version entry")
+			// A head write after a failed snapshot would make this save the only copy of
+			// what it replaced, so the failure is the commit's refusal.
+			if err := d.putVersion(ctx, "overwrite", snapshotOf(existingNode)); err != nil {
+				return err
 			}
 			snapshotted = true
 		}
@@ -456,7 +470,7 @@ func (d *kvfsDriver) overwriteFileNode(ctx context.Context, p commitFileParams, 
 		return d.store.PutNode(existingNode, nodeRev)
 	}); err != nil {
 		if err == ErrCASConflict {
-			return "", errors.New("kvfs: file overwrite failed after max CAS retries")
+			return "", commitError{class: classCASExhausted, err: errors.New("kvfs: file overwrite failed after max CAS retries")}
 		}
 		return "", err
 	}

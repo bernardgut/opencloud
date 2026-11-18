@@ -57,12 +57,13 @@ var (
 	}, []string{"prefix"})
 
 	// KVAuthoritativeReads counts leader reads confirming a direct-read miss:
+	// verified = a leader read made without a direct-read miss (a verdict's premise);
 	// lag_caught = the leader had what the replica's view missed,
 	// confirmed_absent = the miss is real, error = the read failed (decode
 	// failures count here only on the children/node/space confirm paths).
 	KVAuthoritativeReads = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "kvfs_kv_authoritative_reads_total",
-		Help: "Authoritative leader reads confirming a direct-read miss, by bucket and outcome (lag_caught, confirmed_absent, error).",
+		Help: "Authoritative leader reads confirming a direct-read miss, by bucket and outcome (lag_caught, confirmed_absent, error, verified).",
 	}, []string{"bucket", "outcome"})
 
 	// KVAuthoritativeReadDuration observes each leader read (STREAM.MSG.GET):

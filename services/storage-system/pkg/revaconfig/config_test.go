@@ -40,3 +40,17 @@ func TestStorageSystemFromStruct_DataProviderKVFSWithoutGC(t *testing.T) {
 		t.Fatalf("storage provider kvfs: gc_enabled=%v gc_run_on_start=%v, want the configured true and true", sp["gc_enabled"], sp["gc_run_on_start"])
 	}
 }
+
+// The orphan reapers' live switches reach the storage provider's kvfs map.
+func TestStorageSystemFromStruct_KVFSOrphanReaperKeys(t *testing.T) {
+	cfg := defaults.DefaultConfig()
+	cfg.Commons = &shared.Commons{}
+	defaults.EnsureDefaults(cfg)
+	cfg.Drivers.KVFS.GCOrphanReaperLive = true
+	cfg.Drivers.KVFS.GCOrphanVersionReaperLive = true
+
+	sp := mapAt(t, StorageSystemFromStruct(cfg), "grpc", "services", "storageprovider", "drivers", "kvfs")
+	if sp["gc_orphan_reaper_live"] != true || sp["gc_orphan_version_reaper_live"] != true {
+		t.Fatalf("storage provider kvfs: reaper_live=%v version_reaper_live=%v, want true true", sp["gc_orphan_reaper_live"], sp["gc_orphan_version_reaper_live"])
+	}
+}

@@ -138,29 +138,63 @@ func (d *kvfsDriver) RestoreRecycleItem(ctx context.Context, ref *provider.Refer
 	var restoredNodeID string
 	var restoredSize int64
 	var undo func() error // reverts the node write
+	// A retry after a half-done restore finds the node already linked; the link below then
+	// writes nothing and the size is not added again.
+	var alreadyLinked, linkCreated bool
 
 	// A file keeps its date and etag from the trash snapshot, so clients that kept a copy
 	// download nothing; a live directory keeps its date and gets a fresh etag, so clients list
 	// it again. Locks are dropped, as decomposedfs drops them on delete.
+	// fresh is a record this attempt created where the store held none (an old-format entry, or a
+	// folder whose record a completed purge removed), freshETag the etag it wrote.
+	var fresh bool
+	var freshETag string
 	if trashItem.Node.Type == NodeTypeDir {
-		liveNode, rev, gerr := d.store.GetNode(spaceID, trashItem.NodeID)
-		if gerr == nil {
-			trashed := *liveNode
+		if _, _, gerr := d.store.GetNode(spaceID, trashItem.NodeID); gerr == nil {
+			// The record is re-read on every attempt: a purge that marked it owns the
+			// content, a restore that un-trashed it at another path owns the node, and
+			// un-trashed at this path it is this restore retried.
+			var trashed, written NodeEntry
+			err := d.putNodeWithCASCheck(spaceID, trashItem.NodeID, func(n *NodeEntry) error {
+				if n.Purging {
+					return errtypes.NotFound(key)
+				}
+				if n.ParentID != parentID || n.Name != restoreName {
+					// Un-trashed, the record is another restore's. Trashed, the mark may be
+					// stale on a folder back in the tree: one its own parent lists at the
+					// leader is refused the same way.
+					if !n.Trashed {
+						return errtypes.AlreadyExists("kvfs: the item is already restored at another path")
+					}
+					holder, listed, cerr := d.store.ConfirmChildAuthoritative(spaceID, n.ParentID, n.Name)
+					if cerr != nil {
+						return cerr
+					}
+					if listed && holder == n.ID {
+						return errtypes.AlreadyExists("kvfs: the item is already restored at another path")
+					}
+				}
+				trashed = *n
+				n.ParentID, n.Name, n.ETag, n.Lock, n.Trashed = parentID, restoreName, calculateEtag(n.ID, now), nil, false
+				written = *n
+				return nil
+			})
+			switch {
+			case err == nil:
+			case errors.Cause(err) == ErrNodeNotFound:
+				return errtypes.NotFound(key)
+			case errors.Cause(err) == ErrCASConflict:
+				return errors.Wrap(err, "kvfs: failed to update restored directory node")
+			default:
+				return err
+			}
 			undo = func() error {
 				return d.putNodeWithCAS(spaceID, trashed.ID, func(n *NodeEntry) {
 					n.ParentID, n.Name, n.ETag, n.Trashed = trashed.ParentID, trashed.Name, trashed.ETag, trashed.Trashed
 				})
 			}
-			liveNode.ParentID = parentID
-			liveNode.Name = restoreName
-			liveNode.ETag = calculateEtag(liveNode.ID, now)
-			liveNode.Lock = nil
-			liveNode.Trashed = false
-			if err := d.store.PutNode(liveNode, rev); err != nil {
-				return errors.Wrap(err, "kvfs: failed to update restored directory node")
-			}
-			restoredNodeID = liveNode.ID
-			restoredSize = liveNode.Size
+			restoredNodeID = written.ID
+			restoredSize = written.Size
 		} else {
 			// Old trash entries lost the subtree: the directory comes back empty, with a fresh
 			// date and etag and no size.
@@ -173,8 +207,12 @@ func (d *kvfsDriver) RestoreRecycleItem(ctx context.Context, ref *provider.Refer
 			restoredNode.Lock = nil
 			restoredNode.Trashed = false
 			if err := d.store.PutNode(&restoredNode, 0); err != nil {
+				if errors.Cause(err) == ErrCASConflict {
+					return errtypes.Aborted("kvfs: a record of the item appeared underneath the restore")
+				}
 				return err
 			}
+			fresh, freshETag = true, restoredNode.ETag
 			createdChildren := true
 			if err := d.store.PutChildren(spaceID, restoredNode.ID, ChildMap{}, 0); err != nil {
 				createdChildren = false
@@ -196,51 +234,71 @@ func (d *kvfsDriver) RestoreRecycleItem(ctx context.Context, ref *provider.Refer
 		restoredNode.ParentID = parentID
 		restoredNode.Name = restoreName
 		restoredNode.Lock = nil
-		if err := d.store.PutNode(&restoredNode, 0); err != nil {
+		switch err := d.store.PutNode(&restoredNode, 0); {
+		case err == nil:
+			undo = func() error { return d.store.DeleteNode(spaceID, restoredNode.ID) }
+		case errors.Cause(err) == ErrCASConflict:
+			// The node exists: a retry after a half-done restore, a delete that died before
+			// removing the node, or a purge's mark. The node predates this attempt, so
+			// nothing of it is this attempt's to undo; at this path the link below completes
+			// the restore unless it is already there, a mark or another path refuses.
+			leaderNode, linked, lerr := confirmTrashNodeAtLeader(d.store, spaceID, restoredNode.ID)
+			if lerr != nil {
+				return lerr
+			}
+			if leaderNode == nil || leaderNode.Purging || leaderNode.Trashed {
+				return errtypes.NotFound(key)
+			}
+			if leaderNode.ParentID != parentID || leaderNode.Name != restoreName {
+				return errtypes.AlreadyExists("kvfs: the item is already restored at another path")
+			}
+			alreadyLinked = linked
+			restoredNode.Size = leaderNode.Size
+			undo = func() error { return nil }
+		default:
 			return err
 		}
-		undo = func() error { return d.store.DeleteNode(spaceID, restoredNode.ID) }
 		restoredNodeID = restoredNode.ID
 		restoredSize = restoredNode.Size
 	}
 
-	if err := d.updateChildrenWithCASCheck(spaceID, parentID, func(children ChildMap) error {
-		if id, ok := children[restoreName]; ok && id != restoredNodeID {
-			return errtypes.AlreadyExists(restoreName)
-		}
-		children[restoreName] = restoredNodeID
-		return nil
-	}); err != nil {
-		if uerr := undo(); uerr != nil {
-			d.log.Error().Err(uerr).Str("space_id", spaceID).Str("node_id", restoredNodeID).Msg("RestoreRecycleItem: failed to revert the node write")
-		}
-		return err
-	}
-
-	// A crash between the link above and this delete leaves the item restored with
-	// its entry still listed; reconcileTrash drops such entries.
-	if err := d.store.DeleteTrash(spaceID, key, trashRev); err != nil {
-		if errors.Cause(err) != ErrCASConflict && err != ErrNotFound {
+	if !alreadyLinked {
+		if err := d.updateChildrenWithCASCheck(spaceID, parentID, func(children ChildMap) error {
+			id, ok := children[restoreName]
+			if ok && id != restoredNodeID {
+				return errtypes.AlreadyExists(restoreName)
+			}
+			linkCreated = !ok
+			children[restoreName] = restoredNodeID
+			return nil
+		}); err != nil {
+			if uerr := undo(); uerr != nil {
+				d.log.Error().Err(uerr).Str("space_id", spaceID).Str("node_id", restoredNodeID).Msg("RestoreRecycleItem: failed to revert the node write")
+			}
 			return err
 		}
-		// A purge claimed the entry and is destroying the content: take the
-		// name back only while it still points at the restored node, then undo
-		// the node write.
-		if uerr := d.updateChildrenWithCASCheck(spaceID, parentID, func(children ChildMap) error {
-			if children[restoreName] == restoredNodeID {
-				delete(children, restoreName)
-			}
-			return nil
-		}); uerr != nil {
-			d.log.Error().Err(uerr).Str("space_id", spaceID).Str("node_id", restoredNodeID).Msg("RestoreRecycleItem: failed to unlink the node after losing the trash entry to a purge")
+		// The size counts as soon as the file is in the tree and only when this link put it
+		// there: a retry that finds the name in place adds nothing.
+		if linkCreated {
+			d.propagateTreeSize(commitCtx, spaceID, parentID, restoredSize)
 		}
-		if uerr := undo(); uerr != nil && errors.Cause(uerr) != ErrNodeNotFound {
-			d.log.Error().Err(uerr).Str("space_id", spaceID).Str("node_id", restoredNodeID).Msg("RestoreRecycleItem: failed to revert the node write after losing the trash entry to a purge")
-		}
-		return errtypes.NotFound(key)
 	}
 
-	d.propagateTreeSize(commitCtx, spaceID, parentID, restoredSize)
+	// The entry goes last. A crash between the link above and this delete leaves the item
+	// restored with its entry listed: a purge then finds the node live and linked at the
+	// leader and destroys nothing, and the reconciler drops the entry past the GC cutoff.
+	if hook := d.trashDeleteFailHook; hook != nil {
+		if err := hook(); err != nil {
+			return err
+		}
+	}
+	if err := d.store.DeleteTrash(spaceID, key, trashRev); err != nil {
+		if errors.Cause(err) != ErrCASConflict && errors.Cause(err) != ErrNotFound {
+			return err
+		}
+		return d.settleLostTrashDelete(commitCtx, lostRestore{spaceID: spaceID, key: key, parentID: parentID, name: restoreName,
+			nodeID: restoredNodeID, size: restoredSize, item: trashItem, undo: undo, fresh: fresh, freshETag: freshETag})
+	}
 
 	return nil
 }
@@ -253,8 +311,9 @@ func (d *kvfsDriver) PurgeRecycleItem(ctx context.Context, ref *provider.Referen
 
 	// WARNING: the claim must precede any destruction - a concurrent restore
 	// wins or loses the trash entry's revision, never races a half-destroyed
-	// item. A crash after the claim leaves unreachable nodes/blobs for the
-	// orphan reconciliation, not a restorable-but-broken item.
+	// item. A crash after the claim leaves a marked record (its blob stays
+	// referenced) and a folder's subtree to the reconciler and fsck, not a
+	// restorable-but-broken item.
 	trashItem, err := d.store.ClaimTrash(spaceID, key)
 	if err != nil {
 		if err == ErrNotFound {
@@ -264,6 +323,24 @@ func (d *kvfsDriver) PurgeRecycleItem(ctx context.Context, ref *provider.Referen
 			return errtypes.Aborted("kvfs: the trash item changed underneath the purge")
 		}
 		return err
+	}
+	// Destroy only what nothing references: a live and linked node (a half-done restore or
+	// delete) keeps its content, a young one keeps its entry too, and so does a node that another
+	// listed entry still names.
+	others, err := d.store.ListTrash(spaceID)
+	if err != nil {
+		d.rearmTrash("PurgeRecycleItem", trashItem)
+		return d.countSkip("PurgeRecycleItem", trashItem, skipLeaderError, err).err
+	}
+	unmark, skip := d.guardClaimedTrash("PurgeRecycleItem", trashItem, listingOf(others))
+	if skip != nil {
+		if skip.err != nil {
+			return skip.err
+		}
+		if skip.reason == skipLiveLinkedStale {
+			return nil
+		}
+		return errtypes.Aborted("kvfs: the trash item is live and linked or was re-trashed; nothing was purged")
 	}
 
 	// Detached commit context - partial purge (some blobs deleted in S3, some
@@ -276,17 +353,22 @@ func (d *kvfsDriver) PurgeRecycleItem(ctx context.Context, ref *provider.Referen
 		// Directories: nodes and children maps are still alive in KV.
 		// Recursively delete all descendants, their blobs, and versions.
 		if err := d.recursiveDeleteNodesAndBlobs(commitCtx, spaceID, trashItem.NodeID, 0); err != nil {
-			// Re-arm the claimed entry: an over-deep abort stays restorable
-			// and retriable, as before the claim-first ordering.
-			if perr := d.store.PutTrash(trashItem); perr != nil {
-				d.log.Error().Err(perr).Str("space_id", spaceID).Str("trash_key", key).Msg("PurgeRecycleItem: failed to re-arm the claimed trash entry after an aborted purge")
-			}
+			// Re-arm create-only: an over-deep abort stays restorable and retriable; siblings
+			// destroyed before the abort stay named in the folder's map until the retry
+			// removes it; a newer delete's entry under the same key wins.
+			unmark()
+			d.rearmTrash("PurgeRecycleItem", trashItem)
 			return err
 		}
 		d.store.DeleteNode(spaceID, trashItem.NodeID)
 		d.store.DeleteChildren(spaceID, trashItem.NodeID)
-	} else if trashItem.Node.BlobID != "" {
-		d.blob.Delete(commitCtx, BlobKey(spaceID, trashItem.Node.BlobID))
+	} else {
+		d.purgeVersionEntries(spaceID, trashItem.NodeID)
+		if trashItem.Node.BlobID != "" {
+			d.blob.Delete(commitCtx, BlobKey(spaceID, trashItem.Node.BlobID))
+		}
+		// The marked record goes last: the one a delete left behind, or the one the mark created.
+		d.store.DeleteNode(spaceID, trashItem.NodeID)
 	}
 
 	return nil
@@ -309,6 +391,9 @@ func (d *kvfsDriver) EmptyRecycle(ctx context.Context, ref *provider.Reference) 
 	commitCtx, cancel := d.commitPhase(ctx)
 	defer cancel()
 
+	// Entries not yet claimed by this empty still name their nodes; one a restore claimed keeps
+	// naming its node until the restore completes.
+	listed := listingOf(trashItems)
 	for _, t := range trashItems {
 		// Claim before destroying: an item restored since the listing (or
 		// mid-loop) keeps its content - the restore owns the entry's final
@@ -320,21 +405,34 @@ func (d *kvfsDriver) EmptyRecycle(ctx context.Context, ref *provider.Reference) 
 			}
 			return err
 		}
+		delete(listed, t.Key)
+		// A live and linked node keeps its content; a leader read that failed aborts the
+		// empty like any other store error.
+		unmark, skip := d.guardClaimedTrash("EmptyRecycle", item, listed)
+		if skip != nil {
+			if skip.err != nil {
+				return skip.err
+			}
+			continue
+		}
 		if item.Node.Type == NodeTypeDir {
 			// Abort the whole empty on the first over-deep item: loud
 			// and retriable (after raising the bound) beats silently
 			// leaving some items behind. Already-purged items are gone;
 			// this item is re-armed, the rest stay in the trash untouched.
 			if err := d.recursiveDeleteNodesAndBlobs(commitCtx, spaceID, item.NodeID, 0); err != nil {
-				if perr := d.store.PutTrash(item); perr != nil {
-					d.log.Error().Err(perr).Str("space_id", spaceID).Str("trash_key", item.Key).Msg("EmptyRecycle: failed to re-arm the claimed trash entry after an aborted purge")
-				}
+				unmark()
+				d.rearmTrash("EmptyRecycle", item)
 				return err
 			}
 			d.store.DeleteNode(spaceID, item.NodeID)
 			d.store.DeleteChildren(spaceID, item.NodeID)
-		} else if item.Node.BlobID != "" {
-			d.blob.Delete(commitCtx, BlobKey(spaceID, item.Node.BlobID))
+		} else {
+			d.purgeVersionEntries(spaceID, item.NodeID)
+			if item.Node.BlobID != "" {
+				d.blob.Delete(commitCtx, BlobKey(spaceID, item.Node.BlobID))
+			}
+			d.store.DeleteNode(spaceID, item.NodeID)
 		}
 	}
 

@@ -44,6 +44,10 @@ type BlobStore interface {
 	Upload(ctx context.Context, key string, reader io.Reader, size int64) error
 	Download(ctx context.Context, key string) (io.ReadCloser, error)
 	Delete(ctx context.Context, key string) error
+	// Copy duplicates src under dst by a server-side copy; a missing src is ErrNotFound.
+	Copy(ctx context.Context, src, dst string) error
+	// Stat reports a stored blob's size without its bytes; a missing blob is ErrNotFound.
+	Stat(ctx context.Context, key string) (int64, error)
 	InitMultipartUpload(ctx context.Context, key string) (string, error)
 	UploadPart(ctx context.Context, key, uploadID string, partNumber int, reader io.Reader, size int64) (PartInfo, error)
 	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []PartInfo) error
@@ -266,6 +270,39 @@ func (bs *S3Blobstore) Delete(ctx context.Context, key string) error {
 		return errors.Wrapf(err, "kvfs: failed to delete blob %s", key)
 	}
 	return nil
+}
+
+// Copy duplicates a stored blob under a new key by a server-side copy, so the
+// bytes never leave S3. A missing source is ErrNotFound. One copy request is
+// bounded by S3 at 5 GiB; a larger source is refused with the server's error
+// (README, limitations).
+func (bs *S3Blobstore) Copy(ctx context.Context, src, dst string) error {
+	start := time.Now()
+	_, err := bs.client.CopyObject(ctx,
+		minio.CopyDestOptions{Bucket: bs.bucket, Object: bs.physicalKey(dst)},
+		minio.CopySrcOptions{Bucket: bs.bucket, Object: bs.physicalKey(src)})
+	BlobOperationDuration.WithLabelValues("copy").Observe(time.Since(start).Seconds())
+	if err != nil {
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return errors.Wrapf(ErrNotFound, "kvfs: copy source %s", src)
+		}
+		return errors.Wrapf(err, "kvfs: failed to copy blob %s to %s", src, dst)
+	}
+	return nil
+}
+
+// Stat reads a blob's size without its bytes; a missing blob is ErrNotFound.
+func (bs *S3Blobstore) Stat(ctx context.Context, key string) (int64, error) {
+	start := time.Now()
+	info, err := bs.client.StatObject(ctx, bs.bucket, bs.physicalKey(key), minio.StatObjectOptions{})
+	BlobOperationDuration.WithLabelValues("stat").Observe(time.Since(start).Seconds())
+	if err != nil {
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return 0, errors.Wrapf(ErrNotFound, "kvfs: stat blob %s", key)
+		}
+		return 0, errors.Wrapf(err, "kvfs: failed to stat blob %s", key)
+	}
+	return info.Size, nil
 }
 
 // InitMultipartUpload starts an S3 multipart upload and returns the upload ID.

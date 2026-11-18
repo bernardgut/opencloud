@@ -219,8 +219,6 @@ func TestListByPrefix_FailsOnClosedWithoutProof(t *testing.T) {
 	}
 }
 
-// The quiet-path end: the last delivery reports nothing pending, so the
-// listing is complete with no leader read at all.
 // A zero-pending delivery ends the listing only through one leader read
 // that delivery already covers: the consumer's own count is a hint, the
 // leader's sequence is the proof.

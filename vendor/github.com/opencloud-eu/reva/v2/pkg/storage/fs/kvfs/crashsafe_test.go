@@ -171,14 +171,18 @@ func TestCrashSafe_PurgeRecycleItem_CompletesAfterCancel(t *testing.T) {
 	d := testDriver(t, store, blob)
 	setupSpaceWithFile(store, "s1", "root", "f1", "trashed.txt")
 
-	// Pre-populate trash to skip the delete step (we want to test purge in isolation).
+	// Pre-populate the trash the way Delete leaves a file: the snapshot in the
+	// entry, the node gone, the name unlinked (purge is tested in isolation).
+	snapshot := *store.nodes["s1.f1"]
+	delete(store.nodes, "s1.f1")
+	store.children["s1.root"] = ChildMap{}
 	trashEntry := &TrashEntry{
 		Key:          "trash-key-1",
 		NodeID:       "f1",
 		SpaceID:      "s1",
 		OriginalPath: "/trashed.txt",
 		DeletionTime: 1000,
-		Node:         *store.nodes["s1.f1"],
+		Node:         snapshot,
 	}
 	if err := store.PutTrash(trashEntry); err != nil {
 		t.Fatalf("PutTrash: %v", err)

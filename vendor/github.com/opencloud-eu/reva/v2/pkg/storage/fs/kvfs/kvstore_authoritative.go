@@ -119,6 +119,49 @@ func (s *KVStore) GetNodeAuthoritative(spaceID, nodeID string) (*NodeEntry, bool
 	return &n, true, nil
 }
 
+// GetNodeAtLeader reads one node at the stream leader for a verdict that
+// needs the leader's answer without a direct-read miss: counted as verified
+// when found, confirmed_absent when not.
+func (s *KVStore) GetNodeAtLeader(spaceID, nodeID string) (*NodeEntry, bool, error) {
+	bucket := s.nodes.Bucket()
+	data, _, ok, err := s.getLastAuthoritative(s.nodes, nodeKey(spaceID, nodeID))
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		countAuthoritativeOutcome(bucket, false)
+		return nil, false, nil
+	}
+	var n NodeEntry
+	if err := msgpack.Unmarshal(data, &n); err != nil {
+		KVAuthoritativeReads.WithLabelValues(bucket, "error").Inc()
+		return nil, false, errors.Wrapf(err, "kvfs: corrupt node %s/%s at the leader", spaceID, nodeID)
+	}
+	KVAuthoritativeReads.WithLabelValues(bucket, "verified").Inc()
+	return &n, true, nil
+}
+
+// GetNodeWithRevAtLeader is GetNodeAtLeader with the revision the record holds at the
+// leader, for a conditioned write whose decision a replica's trailing view must not make.
+func (s *KVStore) GetNodeWithRevAtLeader(spaceID, nodeID string) (*NodeEntry, uint64, bool, error) {
+	bucket := s.nodes.Bucket()
+	data, rev, ok, err := s.getLastAuthoritative(s.nodes, nodeKey(spaceID, nodeID))
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if !ok {
+		countAuthoritativeOutcome(bucket, false)
+		return nil, 0, false, nil
+	}
+	var n NodeEntry
+	if err := msgpack.Unmarshal(data, &n); err != nil {
+		KVAuthoritativeReads.WithLabelValues(bucket, "error").Inc()
+		return nil, 0, false, errors.Wrapf(err, "kvfs: corrupt node %s/%s at the leader", spaceID, nodeID)
+	}
+	KVAuthoritativeReads.WithLabelValues(bucket, "verified").Inc()
+	return &n, rev, true, nil
+}
+
 // GetSpaceAuthoritative reads one space entry at the stream leader; the
 // ghost-space reap confirms a space's absence with it before touching the
 // space's keys.
@@ -139,6 +182,48 @@ func (s *KVStore) GetSpaceAuthoritative(spaceID string) (*SpaceEntry, bool, erro
 	}
 	countAuthoritativeOutcome(bucket, true)
 	return &sp, true, nil
+}
+
+// GetTrashAuthoritative reads one trash entry at the stream leader; a claim's tombstone reads
+// as absent. The purge paths confirm with it that no newer entry owns a node before destroying.
+func (s *KVStore) GetTrashAuthoritative(spaceID, key string) (*TrashEntry, bool, error) {
+	bucket := s.trash.Bucket()
+	data, _, ok, err := s.getLastAuthoritative(s.trash, trashKey(spaceID, key))
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		countAuthoritativeOutcome(bucket, false)
+		return nil, false, nil
+	}
+	var t TrashEntry
+	if err := msgpack.Unmarshal(data, &t); err != nil {
+		KVAuthoritativeReads.WithLabelValues(bucket, "error").Inc()
+		return nil, false, errors.Wrapf(err, "kvfs: corrupt trash entry %s/%s at the leader", spaceID, key)
+	}
+	countAuthoritativeOutcome(bucket, true)
+	return &t, true, nil
+}
+
+// GetVersionAuthoritative reads a version entry at the stream leader; found
+// false is a confirmed absence.
+func (s *KVStore) GetVersionAuthoritative(spaceID, nodeID, key string) (*VersionEntry, bool, error) {
+	bucket := s.versions.Bucket()
+	data, _, ok, err := s.getLastAuthoritative(s.versions, versionKey(spaceID, nodeID, key))
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		countAuthoritativeOutcome(bucket, false)
+		return nil, false, nil
+	}
+	var v VersionEntry
+	if err := msgpack.Unmarshal(data, &v); err != nil {
+		KVAuthoritativeReads.WithLabelValues(bucket, "error").Inc()
+		return nil, false, errors.Wrapf(err, "kvfs: corrupt version entry %s/%s/%s at the leader", spaceID, nodeID, key)
+	}
+	countAuthoritativeOutcome(bucket, true)
+	return &v, true, nil
 }
 
 // scanChildMap finds one name in a msgpack-encoded ChildMap with a streaming

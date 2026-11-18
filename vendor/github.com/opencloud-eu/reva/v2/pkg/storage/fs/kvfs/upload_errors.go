@@ -24,15 +24,19 @@ import (
 	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
 )
 
-// tusErrorFor maps a commit refusal to the tusd error the TUS data handler answers with; tusd
-// answers 500 for any other error type. The class is read through wrapping, so a refusal keeps
-// its status however it travelled. A plain error has no mapping.
+// tusErrorFor maps a commit refusal to the tusd error the TUS data handler answers with: the
+// rows of the status table a client caused or can act on (507 quota, 423 lock, 412 precondition,
+// 404 parent gone, 403 permission revoked). The class is read through wrapping, so a refusal
+// keeps its status however it travelled. A fault without a row answers 500 through commit500;
+// every row ends the session (terminateFailed).
 func tusErrorFor(err error) (tusd.Error, bool) {
 	var (
-		storage errtypes.IsInsufficientStorage
-		locked  errtypes.IsLocked
-		aborted errtypes.IsAborted
-		precond errtypes.IsPreconditionFailed
+		storage  errtypes.IsInsufficientStorage
+		locked   errtypes.IsLocked
+		aborted  errtypes.IsAborted
+		precond  errtypes.IsPreconditionFailed
+		notFound errtypes.IsNotFound
+		denied   errtypes.IsPermissionDenied
 	)
 	switch {
 	case stderrors.As(err, &storage):
@@ -41,17 +45,10 @@ func tusErrorFor(err error) (tusd.Error, bool) {
 		return tusd.NewError("ERR_LOCKED", "resource is locked", http.StatusLocked), true
 	case stderrors.As(err, &aborted), stderrors.As(err, &precond):
 		return tusd.NewError("ERR_PRECONDITION_FAILED", err.Error(), http.StatusPreconditionFailed), true
+	case stderrors.As(err, &notFound):
+		return tusd.NewError("ERR_UPLOAD_TARGET_NOT_FOUND", err.Error(), http.StatusNotFound), true
+	case stderrors.As(err, &denied):
+		return tusd.NewError("ERR_PERMISSION_DENIED", err.Error(), http.StatusForbidden), true
 	}
 	return tusd.Error{}, false
-}
-
-// refusalEndsSession reports a refusal no retry of the same session can pass: its bytes are all
-// staged, so a kept session would look complete to the client's HEAD while the save was refused.
-// Quota exhaustion is the exception: freed space lets the same session commit.
-func refusalEndsSession(te tusd.Error) bool {
-	switch te.HTTPResponse.StatusCode {
-	case http.StatusLocked, http.StatusPreconditionFailed:
-		return true
-	}
-	return false
 }

@@ -85,6 +85,16 @@ func (m *mockBlobStore) Download(ctx context.Context, key string) (io.ReadCloser
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
+func (m *mockBlobStore) Stat(ctx context.Context, key string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.blobs[key]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	return int64(len(b)), nil
+}
+
 func (m *mockBlobStore) Delete(ctx context.Context, key string) error {
 	m.mu.Lock()
 	delete(m.blobs, key)
@@ -94,6 +104,23 @@ func (m *mockBlobStore) Delete(ctx context.Context, key string) error {
 	if hook != nil {
 		hook(key)
 	}
+	return nil
+}
+
+// Copy duplicates the bytes under dst and stamps the copy as young, as a
+// fresh object on S3 is.
+func (m *mockBlobStore) Copy(ctx context.Context, src, dst string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	data, ok := m.blobs[src]
+	if !ok {
+		return ErrNotFound
+	}
+	m.blobs[dst] = append([]byte(nil), data...)
+	if m.blobTimes == nil {
+		m.blobTimes = map[string]time.Time{}
+	}
+	m.blobTimes[dst] = time.Now()
 	return nil
 }
 
@@ -320,6 +347,18 @@ func (m *mockMetadataStore) DeleteNode(spaceID, nodeID string) error {
 	return nil
 }
 
+func (m *mockMetadataStore) DeleteNodeAt(spaceID, nodeID string, expectedRev uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := spaceID + "." + nodeID
+	if m.nodeRevs[key] != expectedRev {
+		return ErrCASConflict
+	}
+	delete(m.nodes, key)
+	delete(m.nodeRevs, key)
+	return nil
+}
+
 func (m *mockMetadataStore) GetChildren(spaceID, parentID string) (ChildMap, uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -381,6 +420,21 @@ func (m *mockMetadataStore) DeleteChildren(spaceID, parentID string) error {
 	delete(m.children, key)
 	delete(m.childRevs, key)
 	return nil
+}
+
+func (m *mockMetadataStore) GetNodeAtLeader(spaceID, nodeID string) (*NodeEntry, bool, error) {
+	return m.GetNodeAuthoritative(spaceID, nodeID)
+}
+
+func (m *mockMetadataStore) GetNodeWithRevAtLeader(spaceID, nodeID string) (*NodeEntry, uint64, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := spaceID + "." + nodeID
+	n, ok := m.nodes[key]
+	if !ok {
+		return nil, 0, false, nil
+	}
+	return copyNode(n), m.nodeRevs[key], true, nil
 }
 
 func (m *mockMetadataStore) GetNodeAuthoritative(spaceID, nodeID string) (*NodeEntry, bool, error) {
@@ -468,6 +522,32 @@ func (m *mockMetadataStore) PutTrash(t *TrashEntry) error {
 	m.trash[k] = &cp
 	m.trashRevs[k] = m.allocRev()
 	return nil
+}
+
+// CreateTrash mirrors the real store's create-only write: an existing key is a conflict.
+func (m *mockMetadataStore) CreateTrash(t *TrashEntry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := t.SpaceID + "." + t.Key
+	if _, exists := m.trash[k]; exists {
+		return ErrCASConflict
+	}
+	cp := *t
+	m.trash[k] = &cp
+	m.trashRevs[k] = m.allocRev()
+	return nil
+}
+
+// GetTrashAuthoritative reads the single map, which is always authoritative.
+func (m *mockMetadataStore) GetTrashAuthoritative(spaceID, key string) (*TrashEntry, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.trash[spaceID+"."+key]
+	if !ok {
+		return nil, false, nil
+	}
+	cp := *t
+	return &cp, true, nil
 }
 
 // GetTrash returns the entry with its revision; an entry a test seeded straight
@@ -560,6 +640,17 @@ func (m *mockMetadataStore) GetVersion(spaceID, nodeID, key string) (*VersionEnt
 		}
 	}
 	return nil, ErrNotFound
+}
+
+func (m *mockMetadataStore) GetVersionAuthoritative(spaceID, nodeID, key string) (*VersionEntry, bool, error) {
+	v, err := m.GetVersion(spaceID, nodeID, key)
+	if err == ErrNotFound {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return v, true, nil
 }
 
 func (m *mockMetadataStore) DeleteVersion(spaceID, nodeID, key string) error {
@@ -1888,117 +1979,65 @@ func TestTUSOverwriteEndToEnd(t *testing.T) {
 // state so the next attempt can re-commit (S3 PUT + commitFileNode are
 // both idempotent).
 
-// TestFinishUploadCommitFailurePreservesSession exercises the load-bearing
-// half of the fix: when commitNode fails on a retryable error (synthesised
-// here via a store failure), the session row MUST remain in the store and
-// UploadInFlight MUST NOT be decremented, so a retry can re-commit.
-func TestFinishUploadCommitFailurePreservesSession(t *testing.T) {
-	store := newMockMetadataStore()
-	blob := newMockBlobStore()
-	d := testDriver(t, store, blob)
-	ctx := testContext()
+// A commit that fails on a store fault discards the session: the 500 answer names the class,
+// the row and the staged bytes are gone, the blob stays for the sweep (the write may still
+// land) and the gauge returns to its value before the session.
+func TestFinishUpload_StoreFaultDiscardsTheSession(t *testing.T) {
+	d, store, blob, _ := emptySaveFixture(t)
+	UploadInFlight.WithLabelValues("tus")
+	gaugeBefore := getGaugeValue(t, "kvfs_upload_in_flight", map[string]string{"protocol": "tus"})
+	up, id := stagedTUSUpload(t, d, "file.txt")
+	setPutNodeErr(store, errors.New("kv store unavailable"))
 
-	setupSpaceWithFile(store, "space-1", "parent-1", "existing-node", "test.txt")
-
-	session := makeSession("space-1", "parent-1", "test.txt")
-	store.putNodeErr = errors.New("kv store unavailable") // a retryable commit failure, unlike a refusal
-	session.Offset = 1024
-	session.Parts = []PartInfo{{PartNumber: 1, ETag: "etag1", Size: 1024}}
-	store.uploads[session.ID] = session
-
-	UploadInFlight.WithLabelValues("tus") // force-init label
-	beforeInFlight := getGaugeValue(t, "kvfs_upload_in_flight", map[string]string{"protocol": "tus"})
-	UploadInFlight.WithLabelValues("tus").Add(1)
-
-	u := &kvfsUpload{session: session, driver: d}
-	if err := u.FinishUpload(ctx); err == nil {
-		t.Fatal("FinishUpload should fail on if-match etag mismatch")
+	err := up.FinishUpload(testContext())
+	assertTUSRefusal(t, err, 500)
+	var te tusd.Error
+	if errors.As(err, &te) && te.ErrorCode != "ERR_COMMIT_FAILED" {
+		t.Errorf("error code = %q, want ERR_COMMIT_FAILED", te.ErrorCode)
 	}
-
-	// Session row must survive - this is the regression we are guarding.
-	if _, err := store.GetUpload(session.ID); err == ErrNotFound {
-		t.Error("upload session was deleted on commit failure - conditional-cleanup contract broken")
+	assertSessionDiscarded(t, d, store, id)
+	if len(blob.deleteCalled) != 0 {
+		t.Errorf("expected no rollback blob Delete on a store fault (the blob stays for the sweep), got %d", len(blob.deleteCalled))
 	}
-
-	// Blob was rolled back so the next retry uploads cleanly.
-	if len(blob.deleteCalled) != 1 {
-		t.Errorf("expected 1 rollback blob Delete on commit failure, got %d", len(blob.deleteCalled))
+	if got := getGaugeValue(t, "kvfs_upload_in_flight", map[string]string{"protocol": "tus"}); got != gaugeBefore {
+		t.Errorf("UploadInFlight: got %v, want %v (the discard returns the gauge)", got, gaugeBefore)
 	}
-
-	// UploadInFlight gauge must not be decremented for a session that's
-	// still in flight. We incremented above to simulate the "in flight"
-	// state at FinishUpload entry; after a failed commit it should still
-	// be one above the baseline.
-	if got := getGaugeValue(t, "kvfs_upload_in_flight", map[string]string{"protocol": "tus"}); got != beforeInFlight+1 {
-		t.Errorf("UploadInFlight: got %v, want %v (decremented on commit failure)", got, beforeInFlight+1)
+	if got := string(blob.blobs[BlobKey("s1", store.nodes["s1.f1"].BlobID)]); got != "original" {
+		t.Errorf("head = %q, want original", got)
 	}
-
-	// Reset for other tests.
-	UploadInFlight.WithLabelValues("tus").Add(-1)
 }
 
-func TestFinishUploadInjectedCommitFailurePreservesSession(t *testing.T) {
-	store := newMockMetadataStore()
-	blob := newMockBlobStore()
-	d := testDriver(t, store, blob)
+// A commit failed through the commit-fail seam discards the session too: the blob stored before
+// the seam is rolled back, the row and the staged bytes are gone, the gauge returns; with the seam
+// cleared a fresh session commits.
+func TestFinishUpload_CommitSeamFailureDiscardsTheSession(t *testing.T) {
+	d, store, blob, _ := emptySaveFixture(t)
 	d.commitFailHook = func() error { return errors.New("injected commit failure (test seam)") }
-	ctx := testContext()
-
-	setupSpaceEmpty(store, "space-1", "parent-1")
-
-	session := makeSession("space-1", "parent-1", "injected.txt")
-	session.S3MultipartID = ""
-	session.Offset = 5
-	store.uploads[session.ID] = session
-	if _, err := d.uploadCache.Append(session.ID, 0, bytes.NewReader([]byte("hello"))); err != nil {
-		t.Fatalf("uploadCache.Append: %v", err)
-	}
-
 	UploadInFlight.WithLabelValues("tus")
-	beforeInFlight := getGaugeValue(t, "kvfs_upload_in_flight", map[string]string{"protocol": "tus"})
-	UploadInFlight.WithLabelValues("tus").Add(1)
+	gaugeBefore := getGaugeValue(t, "kvfs_upload_in_flight", map[string]string{"protocol": "tus"})
+	up, id := stagedTUSUpload(t, d, "injected.txt")
 
-	u := &kvfsUpload{session: session, driver: d}
-	err := u.FinishUpload(ctx)
-	if err == nil {
-		t.Fatal("FinishUpload should fail when the commit-fail seam is set")
+	err := up.FinishUpload(testContext())
+	assertTUSRefusal(t, err, 500)
+	assertSessionDiscarded(t, d, store, id)
+	if len(blob.deleteCalled) != 1 {
+		t.Errorf("expected the blob stored before the seam to be rolled back once, got %d deletes", len(blob.deleteCalled))
 	}
-	if !strings.Contains(err.Error(), "injected commit failure") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Blob was uploaded (injection fires AFTER blob.Upload).
-	if len(blob.blobs) == 0 {
-		t.Error("blob.Upload was never called - injection should fire after blob upload")
+	if got := getGaugeValue(t, "kvfs_upload_in_flight", map[string]string{"protocol": "tus"}); got != gaugeBefore {
+		t.Errorf("UploadInFlight: got %v, want %v", got, gaugeBefore)
 	}
 
-	// Session row must survive (conditional-cleanup contract).
-	if _, err := store.GetUpload(session.ID); err == ErrNotFound {
-		t.Error("session was deleted on injected failure - conditional-cleanup contract broken")
-	}
-
-	// Gauge must not be decremented.
-	if got := getGaugeValue(t, "kvfs_upload_in_flight", map[string]string{"protocol": "tus"}); got != beforeInFlight+1 {
-		t.Errorf("UploadInFlight: got %v, want %v", got, beforeInFlight+1)
-	}
-
-	// Clear the knob and retry - should commit successfully.
 	d.commitFailHook = nil
-	if _, err := d.uploadCache.Append(session.ID, 0, bytes.NewReader([]byte("hello"))); err != nil {
-		t.Fatalf("re-stage uploadCache.Append: %v", err)
+	up2, id2 := stagedTUSUpload(t, d, "injected.txt")
+	if err := up2.FinishUpload(testContext()); err != nil {
+		t.Fatalf("FinishUpload after clearing the seam: %v", err)
 	}
-	store.uploads[session.ID] = session
-	u2 := &kvfsUpload{session: session, driver: d}
-	if err := u2.FinishUpload(ctx); err != nil {
-		t.Fatalf("FinishUpload after clearing inject should succeed: %v", err)
+	if _, err := store.GetUpload(id2); err != ErrNotFound {
+		t.Error("the session should be cleaned up after a successful commit")
 	}
-
-	// Session cleaned up after successful commit.
-	if _, err := store.GetUpload(session.ID); err != ErrNotFound {
-		t.Error("session should be cleaned up after successful commit")
+	if children, _, _ := store.GetChildren("s1", "root"); children["injected.txt"] == "" {
+		t.Error("the fresh session's commit did not link the file")
 	}
-
-	UploadInFlight.WithLabelValues("tus").Add(-1)
 }
 
 // TestFinishUploadDetachedCtxSurvivesCancellation: a request ctx that is

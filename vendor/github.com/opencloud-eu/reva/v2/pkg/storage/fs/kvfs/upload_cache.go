@@ -217,6 +217,8 @@ func newNATSStreamUploadCache(js nats.JetStreamContext, opts natsStreamUploadCac
 	if opts.Replicas <= 0 {
 		opts.Replicas = 1
 	}
+	// The reconcile-failure series exists at zero from the cache's start.
+	UploadCacheStreamReconcileFailures.WithLabelValues(opts.StreamName)
 
 	storage := nats.FileStorage
 	if opts.Storage == "memory" {
@@ -249,8 +251,9 @@ func newNATSStreamUploadCache(js nats.JetStreamContext, opts natsStreamUploadCac
 		// Exists - reconcile config drift (e.g. MaxBytes raised). Update
 		// is a no-op if the config matches.
 		if _, err := js.UpdateStream(cfg); err != nil {
-			// Non-fatal - config-drift updates are best-effort. Log and
-			// continue; the existing stream still works.
+			// Non-fatal: counted and logged, the existing stream config
+			// stays in force.
+			UploadCacheStreamReconcileFailures.WithLabelValues(opts.StreamName).Inc()
 			log.Warn().Err(err).Str("stream", opts.StreamName).
 				Msg("natsStreamUploadCache: UpdateStream config reconcile failed; continuing with existing stream config")
 		}

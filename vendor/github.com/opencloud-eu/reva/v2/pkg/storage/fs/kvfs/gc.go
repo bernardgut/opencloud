@@ -27,14 +27,13 @@ import (
 )
 
 // gcLeaseTTL is the lifetime written into the cluster-wide `gc-sweep` lock
-// entry. It is a SHORT, heartbeat-renewed lease (see renewLeaseUntilDone), not
-// a whole-sweep bound: a live sweeper keeps pushing the expiry forward every
+// entry: a short, heartbeat-renewed lease (see renewLeaseUntilDone), not a
+// whole-sweep bound. A live sweeper pushes the expiry forward every
 // gcLeaseRenewInterval, so the lease only needs to outlive a couple of renew
-// cycles plus NATS/scheduling jitter. A holder that dies mid-sweep stops
-// renewing, so the lease lapses within gcLeaseTTL and a successor can acquire
-// it with NO external lock clearing (previously a flat 30-min TTL that
-// stranded the lock for up to 30 min on a mid-sweep kill). Exposed as a
-// variable so unit tests can override; production code never writes it.
+// cycles plus NATS/scheduling jitter; a holder that dies mid-sweep stops
+// renewing, the lease lapses within gcLeaseTTL and a successor acquires it
+// with no external lock clearing. A variable so unit tests can override it;
+// production code never writes it.
 var gcLeaseTTL = 90 * time.Second
 
 // gcLeaseRenewInterval is how often the live holder renews the sweep lease.
@@ -44,15 +43,25 @@ var gcLeaseRenewInterval = 30 * time.Second
 
 // GCResult holds the outcome of a single GC run.
 type GCResult struct {
-	BlobsScanned          int
-	BlobsDeleted          int
-	WouldDelete           int
-	ChildrenReconciled    int // stale or duplicate oc-children entries removed
-	TrashReconciled       int // stale oc-trash entries removed (node already restored)
-	ExpiredUploadsCleaned int // sessions past expiry, or with no expiry and older than the session TTL
-	CorruptUploadsReaped  int // unparseable upload entries older than the session TTL
-	Errors                int
-	Duration              time.Duration
+	BlobsScanned       int
+	BlobsDeleted       int
+	WouldDelete        int
+	ChildrenReconciled int // stale or duplicate oc-children entries removed
+	ChildrenKept       int // oc-children entries kept: the node is listed nowhere under its own parent
+
+	// Orphan reapers (dry-run unless switched live).
+	OrphanNodesSeen           int // unlinked nodes seen for the first time (re-link waits for the next sweep)
+	OrphanNodesWouldRelink    int // unlinked nodes the reaper would re-link (dry-run)
+	OrphanNodesRelinked       int // unlinked nodes re-linked under their own parent
+	OrphanVersionsWouldDelete int // version entries of gone files the reaper would delete (dry-run)
+	OrphanVersionsDeleted     int // version entries of gone files deleted
+	OrphanVersionsSpared      int // version entries kept: a trash entry names the file at the leader, or the file or its node-id entry is back before the verdict
+	TrashReconciled           int // stale oc-trash entries removed (node already restored)
+	TrashDeduped              int // redundant oc-trash entries sharing a node id removed
+	ExpiredUploadsCleaned     int // sessions past expiry, or with no expiry and older than the session TTL
+	CorruptUploadsReaped      int // unparseable upload entries older than the session TTL
+	Errors                    int
+	Duration                  time.Duration
 
 	// Expired sessions dropped with their multipart abort still failing past
 	// the give-up bound; their S3 parts remain.
@@ -69,6 +78,7 @@ type GCResult struct {
 	// Write-stability gate on the per-space blob-delete verdict.
 	CandidatesRescued  int // delete candidates found live by the one rebuild
 	CandidatesDeferred int // delete candidates deferred to the next sweep under concurrent writes
+	ReferenceRebuilds  int // reference sets rebuilt after a moved capture, whatever the rebuild found
 
 	// Root-less spaces (entry present, root node gone: a teardown that failed after the root delete).
 	RootlessSpaces         int // listed spaces whose root node is gone
@@ -89,6 +99,11 @@ type blobGC struct {
 	log      *zerolog.Logger
 	stopCh   chan struct{}
 	holderID string
+
+	// orphanSeen remembers, per space, the node ids this process saw unlinked
+	// on its previous sweep; one goroutine runs the sweep under the lease, so
+	// no mutex.
+	orphanSeen map[string]map[string]struct{}
 
 	// baseCtx is the sweep root context. It defaults to context.Background()
 	// and is replaced by the driver with a context it cancels on Shutdown, so a
@@ -142,6 +157,20 @@ func newBlobGC(store MetadataStore, blob BlobStore, opts *Options, log *zerolog.
 	// dashboard distinguishes "never intervened" from "not exported".
 	GCCandidatesKept.WithLabelValues(opts.BucketPrefix, "rebuild-caught")
 	GCCandidatesKept.WithLabelValues(opts.BucketPrefix, "write-conflict-deferred")
+	for _, outcome := range []string{"rescued", "empty"} {
+		GCReferenceRebuilds.WithLabelValues(opts.BucketPrefix, outcome)
+	}
+	GCVerdictWindow.WithLabelValues(opts.BucketPrefix)
+	GCVerdictGap.WithLabelValues(opts.BucketPrefix)
+	for _, reason := range []string{"unlinked-elsewhere", "duplicate-unmatched"} {
+		GCChildrenKept.WithLabelValues(opts.BucketPrefix, reason)
+	}
+	for _, action := range orphanNodeActions {
+		GCOrphanNodes.WithLabelValues(opts.BucketPrefix, action)
+	}
+	for _, action := range orphanVersionActions {
+		GCOrphanVersions.WithLabelValues(opts.BucketPrefix, action)
+	}
 	return &blobGC{
 		store:  store,
 		blob:   blob,
@@ -151,8 +180,9 @@ func newBlobGC(store MetadataStore, blob BlobStore, opts *Options, log *zerolog.
 		// The uuid suffix keeps co-located instances (the storage and data
 		// provider twins of one process) distinct holders: a renew or
 		// release by one never acts on the other's lease.
-		holderID: host + "-" + uuid.New().String()[:8],
-		baseCtx:  context.Background(),
+		holderID:   host + "-" + uuid.New().String()[:8],
+		baseCtx:    context.Background(),
+		orphanSeen: map[string]map[string]struct{}{},
 	}
 }
 
@@ -373,6 +403,8 @@ func (gc *blobGC) sweep(ctx context.Context) GCResult {
 
 		result.ChildrenReconciled += gc.reconcileChildren(ctx, space.ID, &result)
 		result.TrashReconciled += gc.reconcileTrash(ctx, space.ID, cutoff, &result)
+		gc.reconcileOrphanNodes(ctx, space.ID, &result)
+		gc.reconcileOrphanVersions(ctx, space.ID, &result)
 	}
 
 	gc.cleanExpiredUploads(ctx, uploadEntries, &result)
@@ -400,11 +432,20 @@ func (gc *blobGC) sweep(ctx context.Context) GCResult {
 		Int("corrupt_uploads_reaped", result.CorruptUploadsReaped).
 		Int("upload_sessions_abandoned", result.UploadSessionsAbandoned).
 		Int("children_reconciled", result.ChildrenReconciled).
+		Int("children_kept", result.ChildrenKept).
+		Int("orphan_nodes_seen", result.OrphanNodesSeen).
+		Int("orphan_nodes_would_relink", result.OrphanNodesWouldRelink).
+		Int("orphan_nodes_relinked", result.OrphanNodesRelinked).
+		Int("orphan_versions_would_delete", result.OrphanVersionsWouldDelete).
+		Int("orphan_versions_deleted", result.OrphanVersionsDeleted).
+		Int("orphan_versions_spared", result.OrphanVersionsSpared).
 		Int("trash_reconciled", result.TrashReconciled).
+		Int("trash_deduped", result.TrashDeduped).
 		Int("orphan_personal_spaces_deleted", result.OrphanPersonalSpacesDeleted).
 		Int("orphan_project_spaces_surfaced", result.OrphanProjectSpaces).
 		Int("candidates_rescued", result.CandidatesRescued).
 		Int("candidates_deferred", result.CandidatesDeferred).
+		Int("reference_rebuilds", result.ReferenceRebuilds).
 		Int("residue_keys_deleted", result.ResidueKeysDeleted).
 		Int("residue_blobs_deleted", result.ResidueBlobsDeleted).
 		Int("rootless_spaces", result.RootlessSpaces).
@@ -662,8 +703,12 @@ func allOwnersClassified(owners []string, liveness map[string]bool) bool {
 // rebuild once; still moving - defer this space's deletes to the next sweep.
 // A candidate deleted here was therefore provably unreferenced across its
 // whole verdict window. Writes after the final capture cannot resurrect a
-// candidate: every reference-writing path either mints a fresh blob (younger
-// than the cutoff) or re-references a blob that held a live entry throughout.
+// candidate: a commit or a version restore names only a blob minted inside
+// the operation (the restore copies the version's blob before its head
+// write, so a trimmed entry's blob is never a head's), and a blob minted
+// inside an operation is younger than the cutoff; every other reference
+// move (restore from trash, delete) carries a blob that held a live entry
+// throughout.
 func (gc *blobGC) sweepSpaceBlobs(ctx context.Context, spaceID string, uploads []*UploadSession, cutoff time.Time, result *GCResult) {
 	seqs, err := gc.store.SpaceRefSeqs(spaceID)
 	if err != nil {
@@ -672,6 +717,7 @@ func (gc *blobGC) sweepSpaceBlobs(ctx context.Context, spaceID string, uploads [
 		result.Errors++
 		return
 	}
+	firstCapture := time.Now()
 
 	refs, err := gc.buildSpaceReferenceSet(spaceID, uploads)
 	if err != nil {
@@ -720,6 +766,12 @@ func (gc *blobGC) sweepSpaceBlobs(ctx context.Context, spaceID string, uploads [
 		result.Errors++
 		return
 	}
+	// The window closes at the last capture that answered; a verdict that
+	// never reached a re-check (no candidate) or lost a capture has none.
+	lastCapture := time.Now()
+	observeWindow := func() {
+		GCVerdictWindow.WithLabelValues(gc.opts.BucketPrefix).Observe(lastCapture.Sub(firstCapture).Seconds())
+	}
 	if check != seqs {
 		// References moved while the verdict formed: rebuild once inside a
 		// fresh capture.
@@ -740,14 +792,21 @@ func (gc *blobGC) sweepSpaceBlobs(ctx context.Context, spaceID string, uploads [
 			}
 			rescreened = append(rescreened, blob)
 		}
+		result.ReferenceRebuilds++
 		if rescued > 0 {
 			result.CandidatesRescued += rescued
 			GCCandidatesKept.WithLabelValues(gc.opts.BucketPrefix, "rebuild-caught").Add(float64(rescued))
+			GCReferenceRebuilds.WithLabelValues(gc.opts.BucketPrefix, "rescued").Inc()
 			gc.log.Info().Str("space_id", spaceID).Int("rescued", rescued).
 				Msg("gc: rebuild found live references for delete candidates")
+		} else {
+			GCReferenceRebuilds.WithLabelValues(gc.opts.BucketPrefix, "empty").Inc()
+			gc.log.Info().Str("space_id", spaceID).Int("candidates", len(rescreened)).
+				Msg("gc: rebuild found no live references, the candidates stand")
 		}
 		candidates = rescreened
 		if len(candidates) == 0 {
+			observeWindow()
 			return
 		}
 		check, err = gc.store.SpaceRefSeqs(spaceID)
@@ -757,14 +816,17 @@ func (gc *blobGC) sweepSpaceBlobs(ctx context.Context, spaceID string, uploads [
 			result.Errors++
 			return
 		}
+		lastCapture = time.Now()
 		if check != seqs {
 			result.CandidatesDeferred += len(candidates)
 			GCCandidatesKept.WithLabelValues(gc.opts.BucketPrefix, "write-conflict-deferred").Add(float64(len(candidates)))
 			gc.log.Info().Str("space_id", spaceID).Int("deferred", len(candidates)).
 				Msg("gc: concurrent reference writes, deferring the space's blob deletes to the next sweep")
+			observeWindow()
 			return
 		}
 	}
+	observeWindow()
 
 	for _, blob := range candidates {
 		if ctx.Err() != nil {
@@ -806,6 +868,7 @@ func (gc *blobGC) buildSpaceReferenceSet(spaceID string, uploads []*UploadSessio
 	if err != nil {
 		return nil, err
 	}
+	nodesListed := time.Now()
 	for _, n := range nodes {
 		if n.BlobID != "" {
 			refs[BlobKey(n.SpaceID, n.BlobID)] = true
@@ -828,6 +891,9 @@ func (gc *blobGC) buildSpaceReferenceSet(spaceID string, uploads []*UploadSessio
 		}
 	}
 
+	// The gap a cross-bucket reference move (restore, delete-to-trash) can
+	// straddle: measured up to the trash listing's start.
+	GCVerdictGap.WithLabelValues(gc.opts.BucketPrefix).Observe(time.Since(nodesListed).Seconds())
 	trashEntries, err := gc.store.ListTrash(spaceID)
 	if err != nil {
 		return nil, err

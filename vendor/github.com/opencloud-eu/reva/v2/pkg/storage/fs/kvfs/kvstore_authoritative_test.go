@@ -491,3 +491,58 @@ func TestGetSpaceAuthoritative(t *testing.T) {
 		t.Fatalf("GetSpaceAuthoritative(absent) = (ok=%v, err=%v), want a confirmed absence", ok, err)
 	}
 }
+
+// The leader read of a version entry round-trips a written entry, a bounded
+// one, and confirms a deleted one absent.
+func TestGetVersionAuthoritative(t *testing.T) {
+	s := newTestKVStore(t)
+	if err := s.PutVersion(&VersionEntry{Key: "v1", NodeID: "n1", SpaceID: "s1", BlobID: "b1", Size: 3}); err != nil {
+		t.Fatalf("PutVersion: %v", err)
+	}
+	if err := s.PutVersionBounded(context.Background(), &VersionEntry{Key: "v2", NodeID: "n1", SpaceID: "s1", BlobID: "b2", Size: 4}); err != nil {
+		t.Fatalf("PutVersionBounded: %v", err)
+	}
+	for _, c := range []struct {
+		key  string
+		blob string
+	}{{"v1", "b1"}, {"v2", "b2"}} {
+		v, found, err := s.GetVersionAuthoritative("s1", "n1", c.key)
+		if err != nil || !found || v.BlobID != c.blob {
+			t.Fatalf("GetVersionAuthoritative(%s) = %+v, %v, %v; want the entry naming %s", c.key, v, found, err, c.blob)
+		}
+	}
+	if err := s.DeleteVersion("s1", "n1", "v1"); err != nil {
+		t.Fatalf("DeleteVersion: %v", err)
+	}
+	if _, found, err := s.GetVersionAuthoritative("s1", "n1", "v1"); err != nil || found {
+		t.Fatalf("after the delete: found=%v err=%v, want absent", found, err)
+	}
+	if _, found, err := s.GetVersionAuthoritative("s1", "n1", "never"); err != nil || found {
+		t.Fatalf("unknown key: found=%v err=%v, want absent", found, err)
+	}
+}
+
+// GetNodeAtLeader counts a found node as verified, never as a caught lag,
+// and an absent one as confirmed absent.
+func TestGetNodeAtLeader_CountsVerified(t *testing.T) {
+	s := newTestKVStore(t)
+	if err := s.PutNode(&NodeEntry{ID: "n1", SpaceID: "s1", Name: "n1", Type: NodeTypeFile}, 0); err != nil {
+		t.Fatalf("PutNode: %v", err)
+	}
+	bucket := s.nodes.Bucket()
+	count := func(outcome string) float64 {
+		return getCounterValue(t, "kvfs_kv_authoritative_reads_total", map[string]string{"bucket": bucket, "outcome": outcome})
+	}
+	verifiedBefore, lagBefore, absentBefore := count("verified"), count("lag_caught"), count("confirmed_absent")
+
+	if _, found, err := s.GetNodeAtLeader("s1", "n1"); err != nil || !found {
+		t.Fatalf("GetNodeAtLeader(n1) found=%v err=%v, want found", found, err)
+	}
+	if _, found, err := s.GetNodeAtLeader("s1", "never"); err != nil || found {
+		t.Fatalf("GetNodeAtLeader(never) found=%v err=%v, want absent", found, err)
+	}
+
+	if v, l, a := count("verified")-verifiedBefore, count("lag_caught")-lagBefore, count("confirmed_absent")-absentBefore; v != 1 || l != 0 || a != 1 {
+		t.Fatalf("deltas verified=%v lag_caught=%v confirmed_absent=%v, want 1 0 1", v, l, a)
+	}
+}

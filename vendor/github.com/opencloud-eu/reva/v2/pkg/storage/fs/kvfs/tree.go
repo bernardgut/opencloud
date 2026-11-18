@@ -18,6 +18,7 @@ package kvfs
 import (
 	"context"
 	"fmt"
+	"github.com/pkg/errors"
 	"time"
 
 	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
@@ -37,7 +38,8 @@ import (
 //
 // Best-effort: an ancestor CAS that exhausts retries bumps
 // `kvfs_tree_size_drift_total` and the walk continues so the rest of the chain
-// stays fresh.
+// stays fresh. The walk ends at the first trashed ancestor its parent no longer
+// lists: a change inside the trash never reaches the live tree.
 func (d *kvfsDriver) propagateTreeSize(ctx context.Context, spaceID, nodeID string, delta int64) {
 	currentID := nodeID
 	const maxDepth = 100
@@ -48,7 +50,7 @@ func (d *kvfsDriver) propagateTreeSize(ctx context.Context, spaceID, nodeID stri
 			// a non-mutating GetNode so the rest of the chain still gets a
 			// chance to be propagated.
 			node, _, err := d.store.GetNode(spaceID, currentID)
-			if err != nil || node.ParentID == "" {
+			if err != nil || node.ParentID == "" || (node.Trashed && !d.listedAtLeader(spaceID, node)) {
 				return
 			}
 			currentID = node.ParentID
@@ -91,7 +93,15 @@ func (d *kvfsDriver) propagateOneAncestor(spaceID, nodeID string, delta int64) (
 		if perr := d.store.PutNode(node, rev); perr != nil {
 			return perr
 		}
-		nextID = node.ParentID
+		// A trashed ancestor its parent no longer lists ends the walk: the detached folder keeps
+		// the size it holds for its restore, and the delete that detached it settled the live tree
+		// above with the size it read at its mark. A mark on a folder the leader still lists is
+		// stale: that folder is part of the live tree.
+		if node.Trashed && !d.listedAtLeader(spaceID, node) {
+			nextID = ""
+		} else {
+			nextID = node.ParentID
+		}
 		return nil
 	})
 	switch {
@@ -117,19 +127,32 @@ func (d *kvfsDriver) propagateOneAncestor(spaceID, nodeID string, delta int64) (
 	}
 }
 
+// listedAtLeader reports whether the node's parent lists it under its name at the leader. A
+// failed read counts as not listed: a marked ancestor then ends the walk.
+func (d *kvfsDriver) listedAtLeader(spaceID string, node *NodeEntry) bool {
+	if node.ParentID == "" {
+		return false
+	}
+	holder, listed, err := d.store.ConfirmChildAuthoritative(spaceID, node.ParentID, node.Name)
+	return err == nil && listed && holder == node.ID
+}
+
 // recursiveDeleteNodesAndBlobs removes all descendant nodes and their S3
 // blobs. depth is the current nesting level below the delete root (external
 // callers pass 0); descending past the configured MaxDeleteDepth aborts
 // with a BadRequest so a pathological tree can never threaten the runtime
 // stack (recursion frames are bounded by the configured depth, constant
-// per deployment). Only the depth violation
-// propagates as an error - per-item store/blob failures stay best-effort,
-// exactly as before.
+// per deployment). A depth violation and a failed leader read of a child
+// propagate as errors; per-item store and blob failures stay best-effort.
 //
-// Deletion is bottom-up (a child dir's subtree is deleted before the child
-// itself), so a depth abort leaves a connected, shallower tree: nothing is
-// orphaned, the item stays restorable, and the operation can be retried
-// after raising the bound.
+// Deletion is bottom-up and best-effort per item. A depth abort returns before
+// the folder's own node and map are removed, so the item stays listed and the
+// purge is retriable after raising the bound; siblings processed before the
+// abort are gone while their names stay in the folder's map until the retry
+// removes it. A child listed here whose own parent is another folder (a move
+// whose old-name removal failed) is skipped and counted: its content is not
+// this folder's to destroy. A child the leader could not answer for aborts
+// the purge the same way, so nothing is left behind a destroyed folder.
 func (d *kvfsDriver) recursiveDeleteNodesAndBlobs(ctx context.Context, spaceID, nodeID string, depth int) error {
 	if max := resolveMaxDeleteDepth(d.opts); depth > max {
 		return errtypes.BadRequest(fmt.Sprintf("kvfs: recursive delete exceeds max depth %d", max))
@@ -139,19 +162,51 @@ func (d *kvfsDriver) recursiveDeleteNodesAndBlobs(ctx context.Context, spaceID, 
 		return nil
 	}
 	for _, childID := range children {
-		child, _, err := d.store.GetNode(spaceID, childID)
+		// The child's parent is read at the leader: a replica that trails a
+		// move would hand a moved child to the destruction below.
+		child, found, err := d.store.GetNodeAuthoritative(spaceID, childID)
 		if err != nil {
+			// The purge aborts before the folder's own node and map go: the
+			// callers re-arm the entry and the purge is retried whole.
+			TrashPurgeSkipped.WithLabelValues(skipLeaderError).Inc()
+			return errors.Wrapf(err, "kvfs: leader read of child %s failed; the purge is retried", childID)
+		}
+		if !found {
+			continue
+		}
+		if child.ParentID != nodeID {
+			TrashPurgeSkipped.WithLabelValues(skipChildReparented).Inc()
+			d.log.Warn().Str("space_id", spaceID).Str("parent_id", nodeID).Str("node_id", childID).Msg("recursiveDeleteNodesAndBlobs: skipped a child listed here but parented elsewhere")
 			continue
 		}
 		if child.Type == NodeTypeDir {
 			if err := d.recursiveDeleteNodesAndBlobs(ctx, spaceID, childID, depth+1); err != nil {
 				return err
 			}
-		} else if child.BlobID != "" {
-			d.blob.Delete(ctx, BlobKey(spaceID, child.BlobID))
+		} else {
+			d.purgeVersionEntries(spaceID, childID)
+			if child.BlobID != "" {
+				d.blob.Delete(ctx, BlobKey(spaceID, child.BlobID))
+			}
 		}
 		d.store.DeleteNode(spaceID, childID)
 		d.store.DeleteChildren(spaceID, childID)
 	}
 	return nil
+}
+
+// purgeVersionEntries removes the version entries of a file whose content is
+// being destroyed. The version blobs stay for the sweep, which stops
+// protecting them once no entry names them.
+func (d *kvfsDriver) purgeVersionEntries(spaceID, nodeID string) {
+	versions, err := d.store.ListVersions(spaceID, nodeID)
+	if err != nil {
+		d.log.Warn().Err(err).Str("space_id", spaceID).Str("node_id", nodeID).Msg("purge: failed to list the version entries")
+		return
+	}
+	for _, v := range versions {
+		if err := d.store.DeleteVersion(spaceID, nodeID, v.Key); err != nil {
+			d.log.Warn().Err(err).Str("space_id", spaceID).Str("node_id", nodeID).Str("version_key", v.Key).Msg("purge: failed to delete a version entry")
+		}
+	}
 }

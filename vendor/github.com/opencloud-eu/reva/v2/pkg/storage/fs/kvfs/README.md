@@ -99,7 +99,7 @@ All values are msgpack-encoded; KV revision numbers drive CAS.
 | `<prefix>-children` | `<spaceID>.<parentID>` | [`ChildMap`](kvstore.go) (`map[name]nodeID`) | Directory listing |
 | `<prefix>-spaces` | `<spaceID>` | [`SpaceEntry`](node.go#L90) | Space root (type, owner, name, quota, root nodeID) |
 | `<prefix>-trash` | `<spaceID>.<trashKey>` | [`TrashEntry`](node.go#L101) | Soft-deleted item with full node snapshot + original path |
-| `<prefix>-versions` | `<spaceID>.<nodeID>.<versionKey>` | [`VersionEntry`](node.go#L113) | File revision: blob ID (shared with the head after a restore), size, etag, checksum, content date, snapshot time |
+| `<prefix>-versions` | `<spaceID>.<nodeID>.<versionKey>` | [`VersionEntry`](node.go#L113) | File revision: blob ID (its own; a restore copies it for the head), size, etag, checksum, content date, snapshot time |
 | `<prefix>-uploads` | `<uploadID>` | [`UploadSession`](node.go#L126) | TUS multipart upload state (S3 multipart ID, parts, offset, expiry, if-match, client modification time, lock id) |
 | `<prefix>-locks` | `<lockKey>` (e.g. `gc-sweep`) | JSON `kvLockEntry` | Distributed locks for cross-pod coordination |
 
@@ -112,9 +112,9 @@ Blobs live under `s3://<bucket>/<spaceID>/<pathified-blobID>`. The
 "pathification" splits a flat UUID into a 2-level hex prefix to keep S3 list
 operations bounded (see `BlobKey()` in [`blobstore.go`](blobstore.go)). A node
 references its blob by `BlobID`; a version entry keeps the `BlobID` its content
-had. Blobs are never copied, so after a restore the head and the restored entry
-share one blob; only GC (§7) deletes blobs that trims or deletes leave
-unreferenced.
+had. A restore is the one copy: the head gets a fresh blob copied server-side
+from the version's, so the entry keeps its own blob and GC (§7) can reclaim it
+once trimmed; only GC deletes blobs that trims or deletes leave unreferenced.
 
 ### 3.3 Identity model
 
@@ -142,8 +142,8 @@ with full-jitter exponential backoff capped at 1 s; see [`cas.go`](cas.go).
 |---|---|---|---|
 | `CreateDir` | CAS `nodes` create + CAS `children` of parent + tree-size propagation | - | MTime + ETag propagated to space root via `propagateTreeSize` |
 | `TouchFile` | CAS `nodes` create + CAS-checked `children` of parent | - | Creates an empty file that keeps the client's modification time; an existing node is `AlreadyExists` (callers then upload the empty content); `markprocessing` only flags an existing node |
-| `Move` | CAS update of (old parent `children`, new parent `children`, node `ParentID`) - 3-phase | - | The node keeps its MTime and ETag; the parents and their ancestors propagate; emits `ItemMoved`. A move onto the node's own name is a no-op |
-| `Delete` | Snapshot to `trash` + remove from parent `children` | - | Soft delete; a locked node needs its lock id; a directory stays in KV marked `Trashed`, and nothing below it can be created, uploaded, moved or deleted by id until restored (uploads already in flight still commit); emits `ItemTrashed`. Blob deletion deferred until `PurgeRecycleItem` |
+| `Move` | CAS update of (old parent `children`, new parent `children`, node `ParentID`) - 3-phase | - | The node keeps its MTime and ETag; the parents and their ancestors propagate; emits `ItemMoved`. A move onto the node's own name is a no-op; the origin is the parent that lists the node under any name (its own parent while it lists it, else the listing the client's path names), so a node a failed move left half moved is moved from where it is listed; by an id-only reference the origin falls back to the node's own parent and, when that parent does not list the node, no name is removed and the size delta is skipped and counted (`kvfs_move_size_delta_skipped_total`) |
+| `Delete` | Snapshot to `trash` under the node-id key + remove from parent `children` | - | Soft delete; a locked node needs its lock id; a directory stays in KV marked `Trashed`, and nothing below it can be created, uploaded, moved or deleted by id until restored (uploads already in flight still commit); emits `ItemTrashed`. Blob deletion deferred until `PurgeRecycleItem`; a repeated Delete re-arms the node's one entry; a folder's size is read inside its trashed-mark CAS and only that is subtracted from the ancestors (read at the leader when the mark failed) |
 | `CreateReference` | - | - | **Not supported** - symlinks are out of scope |
 | `GetPathByID` | Walk `ParentID` via `nodes` reads | - | |
 | `GetMD` | `nodes` get | - | Permission-gated; a revision key `<nodeID>.REV.<key>` as opaque ID stats that version (Stat + ListFileVersions) |
@@ -176,12 +176,12 @@ with full-jitter exponential backoff capped at 1 s; see [`cas.go`](cas.go).
 | Method | KV ops | S3 ops | Notes |
 |---|---|---|---|
 | `ListRecycle` | `ListTrash(spaceID)` | - | |
-| `RestoreRecycleItem` | `PutNode` + CAS-checked parent `children` update + `DeleteTrash` | - | `restoreRef` supports move-on-restore; idempotent (`NotFound` on missing key); a file keeps its MTime and ETag, a directory its MTime with a fresh ETag; the restored item carries no lock; a name that maps to another node is `AlreadyExists` and the item stays in the trash |
-| `PurgeRecycleItem` | `DeleteTrash` | `Delete` (blob) | Idempotent |
-| `EmptyRecycle` | Bulk `DeleteTrash` | Bulk `Delete` | |
+| `RestoreRecycleItem` | `PutNode` + CAS-checked parent `children` update + `DeleteTrash` | - | `restoreRef` supports move-on-restore; idempotent (`NotFound` on missing key); a file keeps its MTime and ETag, a directory its MTime with a fresh ETag; the restored item carries no lock; a name that maps to another node is `AlreadyExists` and the item stays in the trash; a file restore retried after a half done attempt (node linked, entry still listed) completes and counts the size once; a retry that finds the node unlinked at the target (a restore that died before its link, or a delete that died before removing the node) links it; a node live at another path answers `AlreadyExists` |
+| `PurgeRecycleItem` | `DeleteTrash` (the claim), leader reads of the node, the record's purging mark (`PutNode`; created for a file), `DeleteVersion` per entry of the file | `Delete` (blob) | Idempotent; version blobs are reclaimed by the sweep; a node a half-done delete left behind is removed; a child's parent is read at the leader before it is destroyed, and a leader read that fails aborts the purge (the entry is re-armed, nothing is left behind a destroyed folder); a claimed entry whose node is live and linked at the leader is left undestroyed (young: re-armed, `Aborted`; stale: the entry is dropped, the content kept) and counted in `kvfs_trash_purge_skipped_total`, as is a child the leader reports under another parent and content another listed entry of the node still names |
+| `EmptyRecycle` | Bulk `DeleteTrash` (claims), leader reads, purging marks, `DeleteVersion` per entry of each file | Bulk `Delete` | Version blobs are reclaimed by the sweep; skips and counts the same items a purge leaves undestroyed |
 | `ListRevisions` | `ListVersions(spaceID, nodeID)` | - | Keys are revision keys (decomposedfs/posix format), so ocdav can address a version |
-| `DownloadRevision` | `GetVersion` | `GET` | Accepts revision and bare keys; a revision key's node is authorized in the reference's space (as in decomposedfs), a bare key uses the reference's node |
-| `RestoreRevision` | `PutVersion` (current → new entry) + CAS `PutNode` + trim | - (blob re-pointed, not copied) | Restores the node the key names, as `DownloadRevision` resolves it; the restored entry stays listed; trimming runs after the head commit and never drops it |
+| `DownloadRevision` | `GetVersion` | `GET` | Accepts revision and bare keys; a revision key's node is authorized in the reference's space (as in decomposedfs), a bare key uses the reference's node; an entry absent from the direct read is confirmed at the leader before a `NotFound` |
+| `RestoreRevision` | `PutVersion` (current → new entry) + CAS `PutNode` + trim | `Copy` (the version's blob to a fresh head blob, before the head write) | Restores the node the key names, as `DownloadRevision` resolves it; the restored entry stays listed with its own blob; a refused restore discards the copy; trimming runs after the head commit and never drops it; an entry absent from a direct read is confirmed at the leader before the refusal |
 | `AddGrant` / `RemoveGrant` / `UpdateGrant` | CAS update of `NodeEntry.Grants` | - | Inline ACL; CAS-retried |
 | `DenyGrant` | - | - | **Not supported** |
 | `ListGrants` | `nodes` get | - | Populates `Opaque` with role metadata |
@@ -207,6 +207,10 @@ revision numbers. There are no cross-key transactions.
   `Size`. If an ancestor CAS fails after retries, the failure is recorded on
   the `kvfs_tree_size_drift_total` counter and propagation stops - the node
   itself is correct, only the ancestor sums may be slightly stale.
+  The walk ends at the first trashed ancestor its parent no longer lists at the
+  leader: the detached folder keeps the size it holds for its restore, and the
+  delete that detached it settled the live tree above with the size it read at its
+  mark; a mark on a folder still listed is stale and the folder counts as live.
 
 There are no global transactions, so a process crash mid-mutation can leave
 orphan blobs (no metadata pointing at them) or stale upload sessions. Both
@@ -297,15 +301,48 @@ relies on that twin's loop to reclaim the trimmed blobs. Each sweep:
    - re-read the sequences. Unchanged → delete the candidates (or log under
      `GCDryRun`). Changed → rebuild once (candidates found live are
      `rebuild-caught`); changed again → defer the space's deletes to the next
-     sweep (`write-conflict-deferred`). Any cross-bucket reference move
+     sweep (`write-conflict-deferred`). Every rebuild is counted by outcome
+     (`kvfs_gc_reference_rebuilds_total`: `rescued`, `empty`); each space
+     that reached the re-check observes its window, first to last capture
+     (`kvfs_gc_verdict_window_seconds`), and each build the gap from the end
+     of its nodes listing to the start of its trash listing
+     (`kvfs_gc_verdict_gap_seconds`). Any cross-bucket reference move
      (restore, delete-to-trash, version restore) writes into a gated subset,
-     so a straddled listing cannot produce an executed delete on its own (the
-     revision-restore window is guarded separately).
+     so a straddled listing cannot produce an executed delete on its own; a
+     version restore names a blob it copied before its head write, so a
+     trimmed entry's blob can be reclaimed without touching any head.
 5. **Reconcile children and trash** per space (`reconcileChildren`,
    `reconcileTrash`): crash residue repair. Listings only nominate
    candidates; every removal is confirmed at the stream leader (node
    existence and parent for children entries; liveness, reachability and a
-   `GCMinAge` age guard for trash entries).
+   `GCMinAge` age guard for trash entries). Trash entries sharing a node id
+   and a blob, whose node is gone or unlinked at the leader, are reduced to
+   one (newest deletion time, then the node-id key;
+   `kvfs_gc_trash_deduped_total`); young entries always survive. Stale and
+   duplicate entries are deleted at the revision read right before, and an
+   entry whose deletion time moved since the listing is kept, so a delete
+   that re-armed the node-id key meanwhile keeps its entry. A children entry whose node the
+   leader reports under another parent is removed only when that parent
+   lists the node under its own name; otherwise it is the node's only
+   listing and is kept and counted (`kvfs_gc_children_kept_total`, one log
+   line per entry with the node id). Two names of one parent for one node
+   are reduced to the node's own name, or both kept and counted when
+   neither matches. Then the orphan reapers (`gc_orphans.go`): a live node
+   whose parent is a live directory and which no children map lists is
+   remembered and, when this process's previous sweep saw it too, re-linked
+   under its own ParentID and Name after the leader confirms the node, the
+   parent and that the name is free; it is never deleted. A node a trash
+   entry names (listed, or under the node-id key at the leader) is a delete
+   that did not finish and is left to the purge (`in_trash`); a file whose
+   blob is gone is a failed upload's residue and is left alone
+   (`blob_missing`). A version entry whose node is gone at the leader is
+   spared when a listed trash entry naming the node is confirmed at the
+   leader, or when the node or the node-id trash key is back at the leader
+   right before the verdict (a restore inside the window), otherwise
+   deleted. Both start
+   in dry-run (`gc_orphan_reaper_live`, `gc_orphan_version_reaper_live`) and
+   report would-act counts; the memory of unlinked nodes is per process, so
+   two pods alternating the lease each need two sweeps.
 6. **Clean expired upload sessions**: `cleanExpiredUploads` aborts the S3
    multipart and deletes the `uploads` entry for any session past its expiry;
    a failed delete counts as an error and keeps the session for the next
@@ -383,6 +420,8 @@ All fields are loadable from a `map[string]interface{}` via `mapstructure`
 | `GCDryRun` | `gc_dry_run` | `false` | Log-only mode |
 | `GCRunOnStart` | `gc_run_on_start` | `false` | Immediate sweep at boot |
 | `GCUploadReapInterval` | `gc_upload_reap_interval` | `1h` | Upload reap tick between sweeps (compaction, then the reap); `0` disables |
+| `GCOrphanReaperLive` | `gc_orphan_reaper_live` | `false` | Re-link nodes no folder lists under their own parent (`false` = count only) |
+| `GCOrphanVersionReaperLive` | `gc_orphan_version_reaper_live` | `false` | Delete version entries whose file is gone and not in the trash (`false` = count only) |
 | `AuthoritativeReadTimeout` | `authoritative_read_timeout` | `5s` | Bound on one authoritative leader read |
 | `ListingTimeout` | `listing_timeout` | `60s` | Bound on one KV listing proving completeness |
 
@@ -402,7 +441,7 @@ the oldest other one; at `max_versions = 1` the replaced content is not kept.
 | `kvfs_cas_conflicts_total` | counter | `bucket` | Total number of CAS conflict errors detected |
 | `kvfs_max_cas_retries` | gauge | `prefix` | Effective MaxCASRetries bound per kvfs instance (labeled by bucket prefix) |
 | `kvfs_max_delete_depth` | gauge | `prefix` | Effective MaxDeleteDepth bound per kvfs instance (labeled by bucket prefix) |
-| `kvfs_kv_authoritative_reads_total` | counter | `bucket`, `outcome` | Authoritative leader reads confirming a direct-read miss, by bucket and outcome (lag_caught, confirmed_absent, error) |
+| `kvfs_kv_authoritative_reads_total` | counter | `bucket`, `outcome` | Authoritative leader reads confirming a direct-read miss, by bucket and outcome (lag_caught, confirmed_absent, error, verified) |
 | `kvfs_kv_authoritative_read_duration_seconds` | histogram | `bucket` | Duration of authoritative leader reads in seconds, by bucket |
 | `kvfs_kv_authoritative_read_bytes_total` | counter | `bucket` | Value bytes fetched by authoritative leader reads, by bucket |
 | `kvfs_authoritative_read_timeout_seconds` | gauge | `prefix` | Effective authoritative leader-read timeout per kvfs instance (labeled by bucket prefix) |
@@ -420,13 +459,21 @@ the oldest other one; at `max_versions = 1` the replaced content is not kept.
 | `kvfs_event_queue_dropped_total` | counter | - | Events dropped because the async publish queue was full |
 | `kvfs_event_queue_depth` | gauge | - | Current depth of the async event publish queue |
 | `kvfs_tus_phase_duration_seconds` | histogram | `phase` | TUS upload phase duration in seconds |
+| `kvfs_tus_commit_failures_total` | counter | `class` | TUS commits that failed and discarded their session, by class (blob_upload, staging, legacy, cas_exhausted, quota, store, snapshot, other) |
+| `kvfs_tus_discard_failures_total` | counter | `class` | Failed TUS commits whose session discard failed too, by class (the commit classes plus locked, precondition, not_found, permission) |
+| `kvfs_trash_purge_skipped_total` | counter | `reason` | Purge and empty-recycle items left undestroyed after the claim, by reason (live-linked-stale, live-linked-young, leader-error, child-reparented, re-trashed, restore-in-flight) |
+| `kvfs_gc_trash_deduped_total` | counter | - | Redundant oc-trash entries sharing a node id removed by the GC consistency sweep |
 | `kvfs_upload_cache_publish_duration_seconds` | histogram | - | Latency of each NATS JetStream PublishMsg in the upload cache |
+| `kvfs_upload_cache_stream_reconcile_failures_total` | counter | `stream` | Upload staging stream config reconciles that failed at the cache's start, by stream; the existing config stays in force |
 | `kvfs_temp_file_bytes_in_flight` | gauge | - | Total bytes currently held in the upload cache (per-pod) |
 | `kvfs_tree_size_drift_total` | counter | - | Total number of ancestor CAS failures during tree-size propagation |
 | `kvfs_gc_blobs_scanned_total` | counter | - | Total number of S3 blobs scanned by garbage collection |
 | `kvfs_gc_blobs_deleted_total` | counter | - | Total number of orphaned S3 blobs deleted by garbage collection |
 | `kvfs_gc_would_delete_total` | counter | - | Total number of orphaned S3 blobs that would be deleted (dry-run mode) |
 | `kvfs_gc_delete_candidates_kept_total` | counter | `prefix`, `reason` | GC delete candidates kept by the write-stability gate, by bucket prefix and reason (rebuild-caught, write-conflict-deferred) |
+| `kvfs_gc_reference_rebuilds_total` | counter | `prefix`, `outcome` | Reference-set rebuilds of the GC write-stability gate, by bucket prefix and outcome (rescued, empty) |
+| `kvfs_gc_verdict_window_seconds` | histogram | `prefix` | Seconds from the first to the last reference-sequence capture of a space's blob verdict, by bucket prefix |
+| `kvfs_gc_verdict_gap_seconds` | histogram | `prefix` | Seconds between the nodes listing and the trash listing of one reference-set build, by bucket prefix |
 | `kvfs_gc_errors_total` | counter | - | Total number of errors during garbage collection runs |
 | `kvfs_gc_run_duration_seconds` | histogram | - | Duration of garbage collection runs in seconds |
 | `kvfs_gc_orphan_personal_spaces_deleted_total` | counter | - | Total number of orphaned personal spaces (dead owner) reaped by GC |
@@ -436,6 +483,15 @@ the oldest other one; at `max_versions = 1` the replaced content is not kept.
 | `kvfs_gc_residue_keys_deleted_total` | counter | - | Total number of KV entries of deleted spaces reaped by the GC residue sweep |
 | `kvfs_gc_residue_blobs_deleted_total` | counter | - | Total number of S3 blobs of deleted spaces reaped by the GC residue sweep |
 | `kvfs_gc_children_reconciled_total` | counter | - | Total number of stale oc-children entries removed by the GC reconciler |
+| `kvfs_gc_children_kept_total` | counter | `prefix`, `reason` | Children entries the GC reconciler kept instead of removing, by bucket prefix and reason (unlinked-elsewhere, duplicate-unmatched) |
+| `kvfs_move_link_confirm_failures_total` | counter | - | Moves refused because the leader read confirming the origin listing failed |
+| `kvfs_move_size_delta_skipped_total` | counter | - | Moves whose origin listing the leader does not hold; the size delta was not moved |
+| `kvfs_gc_orphan_nodes_total` | counter | `prefix`, `action` | Live nodes no children map lists, found by the GC orphan reaper, by bucket prefix and action (first_seen, would_relink, relinked, name_taken, in_trash, blob_missing) |
+| `kvfs_gc_orphan_versions_total` | counter | `prefix`, `action` | Version entries whose node is gone, found by the GC orphan-version reaper, by bucket prefix and action (would_delete, deleted, spared) |
+| `kvfs_upload_commit_refused_total` | counter | `reason`, `protocol` | Commits refused before the link because the parent folder is trashed or missing, by reason (parent_trashed, parent_missing) and protocol (tus, simple) |
+| `kvfs_version_write_refusals_total` | counter | `op`, `reason` | Writes refused around a version entry, by operation (overwrite, restore) and reason (snapshot-failed, entry-gone, copy-failed) |
+| `kvfs_version_entries_written_total` | counter | `op` | Version entries written to keep replaced content, by operation (overwrite, restore) |
+| `kvfs_version_write_retries_total` | counter | `op` | Version writes retried after a lost answer or a leaderless stream, by operation (overwrite, restore) |
 | `kvfs_gc_trash_reconciled_total` | counter | - | Total number of stale oc-trash entries removed by the GC consistency sweep |
 | `kvfs_gc_expired_uploads_cleaned_total` | counter | - | Total upload sessions reaped by GC (expired, or no expiry and older than the session TTL) |
 | `kvfs_gc_corrupt_uploads_reaped_total` | counter | - | Total unparseable upload entries reaped by GC after exceeding the session TTL |
@@ -492,8 +548,9 @@ corrupt entry, the drain deadline (`listing_timeout`) - fails loudly instead
 of returning a prefix. Verdicts stay guarded above that: the per-space blob
 delete additionally requires write-quiet reference subsets across its whole
 window (the `sweepSpaceBlobs` gate), every reconciler removal is confirmed at
-the stream leader, and purge paths claim the trash entry by revision before
-destroying content. The staged-body Reader follows the same rule: it reads to
+the stream leader, and purge paths claim the trash entry by revision and mark
+the node's record under CAS before destroying content, so a restore's record
+write never interleaves with a destruction. The staged-body Reader follows the same rule: it reads to
 the size the leader reported, never to a replica's pending count.
 
 ### 9.2 Events
@@ -602,6 +659,8 @@ the driver in both implementations).
 | Public links | ➖ | ➖ | Sharing service in both |
 
 ## 11. Limitations
+
+- A version restore copies the version's blob server-side in one request, which S3 bounds at 5 GiB; a larger version is refused (`copy-failed`) until the copy is split into parts.
 
 Known gaps relative to `decomposedfs`. None of these block typical OpenCloud
 workflows on the deployment KVFS targets, but they are documented for

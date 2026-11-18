@@ -69,3 +69,29 @@ func TestEnsureBucketReplicas_SuccessLogsNothing(t *testing.T) {
 		t.Fatalf("ensure_replicas_failures{bucket=t-rep-ok} delta = %v, want 0", d)
 	}
 }
+
+// Every bucket's replica-upgrade failure series exists at zero as soon as
+// the store is open, before any upgrade ran.
+func TestNewKVStore_PreinitialisesEnsureReplicasSeries(t *testing.T) {
+	const metric = "kvfs_kv_ensure_replicas_failures_total"
+	_, url := embeddedNATSWithURL(t)
+	s, err := NewKVStore(&Options{NATSNodes: []string{url}, BucketPrefix: "preinit-rep"}, nil)
+	if err != nil {
+		t.Fatalf("NewKVStore: %v", err)
+	}
+	t.Cleanup(s.Close)
+
+	mf, ok := gatherKVFSMetrics(t)[metric]
+	if !ok {
+		t.Fatalf("%s not gathered", metric)
+	}
+	for _, kv := range []nats.KeyValue{s.nodes, s.children, s.spaces, s.trash, s.uploads, s.versions, s.locks} {
+		m := findMetric(mf, map[string]string{"bucket": kv.Bucket()})
+		if m == nil {
+			t.Fatalf("%s has no series for bucket %s after NewKVStore", metric, kv.Bucket())
+		}
+		if v := m.GetCounter().GetValue(); v != 0 {
+			t.Fatalf("%s{bucket=%s} = %v after NewKVStore, want 0", metric, kv.Bucket(), v)
+		}
+	}
+}

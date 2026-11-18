@@ -119,14 +119,14 @@ func (u *kvfsUpload) GetReader(ctx context.Context) (io.ReadCloser, error) {
 	return u.driver.blob.Download(ctx, blobKey)
 }
 
-// FinishUpload streams the staged body to S3, commits the file node, and
-// cleans up the session entry + staging cache. Cleanup only runs when the
-// whole commit succeeded; on a failure the session and staged bytes stay
-// put so a subsequent attempt (client resume or TTL reaper) can retry,
-// except for a terminal refusal (see refusalEndsSession), which discards
-// them. The commit is idempotent: S3 PUT on the same blob key overwrites
-// and commitFileNode handles the "node already exists" path as an update
-// via the existing CAS loop.
+// FinishUpload streams the staged body to S3, commits the file node and
+// removes the session entry and the staging cache. A failure at any step
+// discards the session (terminateFailed): tusd re-runs no commit, since a
+// PATCH at the size answers 204 without the store and the resume HEAD would
+// read the staged size as complete, so a kept session is a silent loss; the
+// client re-uploads after its back-off. The commit is idempotent: S3 PUT on
+// the same blob key overwrites and commitFileNode handles the "node already
+// exists" path as an update via the existing CAS loop.
 func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 	finishStart := time.Now()
 	defer func() { TUSPhaseDuration.WithLabelValues("finish").Observe(time.Since(finishStart).Seconds()) }()
@@ -149,20 +149,11 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 		AnErr("req_ctx_err", reqCtxErr).
 		Msg("kvfs: FinishUpload entry")
 
-	// Conditional cleanup defer - the load-bearing fix for the orphaned-
-	// blob class of bug. The session row and staged bytes are wiped ONLY
-	// when the full commit succeeded. On a retryable failure (ctx timeout
-	// in the commit phase, S3 errors, commitNode CAS exhaustion, quota)
-	// the session lives until either the next retry commits it or the
-	// uploadSessionTTL reaper clears it; a terminal refusal discards it.
-	var commitSucceeded, discarded bool
+	// Cleanup runs only after a committed node; every failure path discards
+	// the session itself through terminateFailed.
+	var commitSucceeded bool
 	defer func() {
 		if !commitSucceeded {
-			if !discarded {
-				u.driver.log.Warn().
-					Str("session_id", u.session.ID).
-					Msg("kvfs: FinishUpload did not commit - session + cache preserved for retry")
-			}
 			return
 		}
 		if err := u.driver.uploadCache.Drop(u.session.ID); err != nil {
@@ -190,7 +181,7 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 		TUSPhaseDuration.WithLabelValues("blob_upload").Observe(time.Since(blobStart).Seconds())
 		if err != nil {
 			u.driver.log.Error().Err(err).Str("session_id", u.session.ID).Msg("kvfs: legacy multipart complete failed")
-			return errors.Wrap(err, "kvfs: FinishUpload failed to complete legacy multipart")
+			return u.terminateFailed(commitCtx, classLegacy, true, commit500(classLegacy))
 		}
 	} else {
 		// Modern path: hand the staged body to S3 in a single Upload call,
@@ -201,7 +192,8 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 		// multipart part itself.
 		reader, err := u.driver.uploadCache.Reader(u.session.ID)
 		if err != nil {
-			return errors.Wrap(err, "kvfs: temp file missing at FinishUpload")
+			u.driver.log.Error().Err(err).Str("session_id", u.session.ID).Msg("kvfs: temp file missing at FinishUpload")
+			return u.terminateFailed(commitCtx, classStaging, true, commit500(classStaging))
 		}
 		defer reader.Close()
 
@@ -212,7 +204,7 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 		TUSPhaseDuration.WithLabelValues("blob_upload").Observe(blobDur.Seconds())
 		if err != nil {
 			u.driver.log.Error().Err(err).Str("session_id", u.session.ID).Dur("dur", blobDur).Msg("kvfs: blob upload failed")
-			return errors.Wrap(err, "kvfs: blob upload failed")
+			return u.terminateFailed(commitCtx, classBlobUpload, true, commit500(classBlobUpload))
 		}
 		// Finalize only after a fully successful upload, so a partial or failed
 		// read can never commit a checksum over truncated bytes.
@@ -222,7 +214,13 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 
 	if hook := u.driver.commitFailHook; hook != nil {
 		u.driver.log.Warn().Str("session_id", u.session.ID).Msg("kvfs: commit-fail test seam fired")
-		return hook()
+		if err := hook(); err != nil {
+			// The blob is stored by now; a failed commit leaves none behind.
+			if delErr := u.driver.blob.Delete(commitCtx, blobKey); delErr != nil {
+				u.driver.log.Warn().Err(delErr).Str("blob_key", blobKey).Msg("kvfs: rollback blob delete failed - leaving for GC")
+			}
+			return u.terminateFailed(commitCtx, classOther, true, commit500(classOther))
+		}
 	}
 
 	commitStart := time.Now()
@@ -234,20 +232,19 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 	commitDur := time.Since(commitStart)
 	TUSPhaseDuration.WithLabelValues("commit_node").Observe(commitDur.Seconds())
 	if err != nil {
-		u.driver.log.Error().Err(err).Str("session_id", u.session.ID).Dur("dur", commitDur).Msg("kvfs: commitNode failed - rolling back blob")
-		if delErr := u.driver.blob.Delete(commitCtx, blobKey); delErr != nil {
-			u.driver.log.Warn().Err(delErr).Str("blob_key", blobKey).Msg("kvfs: rollback blob delete failed - leaving for GC")
-		}
-		// tusd answers 500 for any error but its own type. A terminal refusal also ends the
-		// session: it holds all its bytes, so the client's HEAD would take the save as done.
-		if te, ok := tusErrorFor(err); ok {
-			if refusalEndsSession(te) {
-				_ = u.Terminate(commitCtx)
-				discarded = true
+		// Every class ends the session: it holds all its bytes, so the client's HEAD would
+		// take the save as done; the class decides the status and the counter. A store
+		// error's write may still land and name this blob, so the blob stays for the sweep.
+		class, te, commitFault, keepBlob := classifyCommit(err)
+		if keepBlob {
+			u.driver.log.Error().Err(err).Str("session_id", u.session.ID).Dur("dur", commitDur).Msg("kvfs: commitNode failed with a store error - the blob is left for GC")
+		} else {
+			u.driver.log.Error().Err(err).Str("session_id", u.session.ID).Dur("dur", commitDur).Msg("kvfs: commitNode failed - rolling back blob")
+			if delErr := u.driver.blob.Delete(commitCtx, blobKey); delErr != nil {
+				u.driver.log.Warn().Err(delErr).Str("blob_key", blobKey).Msg("kvfs: rollback blob delete failed - leaving for GC")
 			}
-			return te
 		}
-		return err
+		return u.terminateFailed(commitCtx, class, commitFault, te)
 	}
 
 	// A client-finished continuation PATCH arrives unauthenticated on the data
@@ -296,18 +293,23 @@ func (u *kvfsUpload) FinishUpload(ctx context.Context) error {
 	return nil
 }
 
-// Terminate aborts the upload: drops the staging cache and deletes the
-// session. Legacy sessions also abort the S3 multipart upload.
+// Terminate aborts the upload: the session row first, then the staging
+// cache; the in-flight gauge follows the row, so a row that survives stays
+// counted. Legacy sessions also abort the S3 multipart upload. The first
+// error is returned: a discard that did not complete is never reported as
+// one.
 func (u *kvfsUpload) Terminate(ctx context.Context) error {
 	if u.session.S3MultipartID != "" {
 		blobKey := BlobKey(u.session.SpaceID, u.session.BlobID)
 		u.driver.blob.AbortMultipartUpload(ctx, blobKey, u.session.S3MultipartID)
 	}
-	if err := u.driver.uploadCache.Drop(u.session.ID); err != nil {
-		u.driver.log.Warn().Err(err).Str("session_id", u.session.ID).Msg("kvfs: failed to drop upload cache entry on terminate")
+	if err := u.driver.store.DeleteUpload(u.session.ID); err != nil {
+		return errors.Wrap(err, "kvfs: terminate: the session row is kept")
 	}
-	u.driver.store.DeleteUpload(u.session.ID)
 	UploadInFlight.WithLabelValues("tus").Dec()
+	if err := u.driver.uploadCache.Drop(u.session.ID); err != nil {
+		return errors.Wrap(err, "kvfs: terminate: the staged bytes are kept")
+	}
 	return nil
 }
 
@@ -360,6 +362,8 @@ func (u *kvfsUpload) commitNode(ctx context.Context, checksum, lockID string) er
 		OwnerID:     u.session.OwnerID,
 		ClientMTime: u.session.ClientMTime,
 		LockID:      lockID,
+		Protocol:    "tus",
+		SessionID:   u.session.ID,
 	})
 	return err
 }

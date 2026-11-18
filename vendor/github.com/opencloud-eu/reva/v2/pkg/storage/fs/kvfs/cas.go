@@ -124,12 +124,15 @@ func (d *kvfsDriver) applyChildIntent(spaceID, parentID string, add map[string]s
 	})
 	if err != nil {
 		if err == ErrCASConflict {
-			return nil, errors.New("kvfs: applyChildIntent failed after max CAS retries")
+			return nil, errChildIntentExhausted
 		}
 		return nil, err
 	}
 	return children, nil
 }
+
+// errChildIntentExhausted is applyChildIntent's exhaustion answer; the commit paths classify it.
+var errChildIntentExhausted = errors.New("kvfs: applyChildIntent failed after max CAS retries")
 
 // updateChildrenWithCAS retries a get-modify-put on a parent's children map.
 // modify mutates the map in place; the put is retried on CAS conflict.
@@ -178,6 +181,30 @@ func (d *kvfsDriver) putNodeWithCAS(spaceID, nodeID string, modify func(node *No
 			return err
 		}
 		modify(node)
+		return d.store.PutNode(node, rev)
+	})
+}
+
+// putNodeAtLeaderCAS is putNodeWithCASCheck reading the record at the stream leader: for a
+// decision a replica's trailing view must not make, since errNoChange skips the write and with
+// it the revision check that would expose the stale view.
+func (d *kvfsDriver) putNodeAtLeaderCAS(spaceID, nodeID string, modify func(node *NodeEntry) error) error {
+	unlock := d.lockParent(spaceID, nodeID)
+	defer unlock()
+	return d.casRetryLoop("node", func() error {
+		node, rev, found, err := d.store.GetNodeWithRevAtLeader(spaceID, nodeID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNodeNotFound
+		}
+		if err := modify(node); err != nil {
+			if err == errNoChange {
+				return nil
+			}
+			return err
+		}
 		return d.store.PutNode(node, rev)
 	})
 }

@@ -228,3 +228,31 @@ func TestOptionsDefaultGCUploadReapInterval(t *testing.T) {
 		t.Errorf("GCUploadReapIntervalDuration() = %v for an unparsable value, want the 1h fallback", got)
 	}
 }
+
+// Both orphan reapers start in dry-run; the live keys switch them, and the
+// global dry-run wins over them.
+func TestOptionsOrphanReapersDefaultDryRun(t *testing.T) {
+	opts, err := parseConfig(minimalConfig())
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if opts.GCOrphanReaperLive || opts.GCOrphanVersionReaperLive || !opts.OrphanReaperDryRun() || !opts.OrphanVersionReaperDryRun() {
+		t.Fatalf("defaults: live=%v/%v dryRun=%v/%v, want false false true true", opts.GCOrphanReaperLive, opts.GCOrphanVersionReaperLive, opts.OrphanReaperDryRun(), opts.OrphanVersionReaperDryRun())
+	}
+	m := minimalConfig()
+	m["gc_orphan_reaper_live"] = true
+	m["gc_orphan_version_reaper_live"] = true
+	if opts, err = parseConfig(m); err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if opts.OrphanReaperDryRun() || opts.OrphanVersionReaperDryRun() {
+		t.Fatal("the live keys did not switch the reapers live")
+	}
+	m["gc_dry_run"] = true
+	if opts, err = parseConfig(m); err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if !opts.OrphanReaperDryRun() || !opts.OrphanVersionReaperDryRun() {
+		t.Fatal("gc_dry_run did not force the reapers into dry-run")
+	}
+}

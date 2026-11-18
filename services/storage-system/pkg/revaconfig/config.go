@@ -203,6 +203,9 @@ func metadataDrivers(localEndpoint string, cfg *config.Config) map[string]any {
 		"gc_run_on_start": cfg.Drivers.KVFS.GCRunOnStart,
 		// Upload sessions are reaped between GC cycles on their own ticker.
 		"gc_upload_reap_interval": cfg.Drivers.KVFS.GCUploadReapInterval,
+		// The orphan reapers' live switches; both default to dry-run.
+		"gc_orphan_reaper_live":         cfg.Drivers.KVFS.GCOrphanReaperLive,
+		"gc_orphan_version_reaper_live": cfg.Drivers.KVFS.GCOrphanVersionReaperLive,
 	}
 
 	return map[string]any{

@@ -871,7 +871,7 @@ func TestGC_ReapsTrimmedVersionBlobsAfterMinAge(t *testing.T) {
 	assertReferencedBlobsExist(t, store, blob)
 }
 
-func TestGC_KeepsBlobSharedByRestoreAfterTrim(t *testing.T) {
+func TestGC_ReclaimsTheTrimmedEntrysBlobAfterRestore(t *testing.T) {
 	d, store, blob := newVersionFixture(t, 3)
 	mustOverwrite(t, d, "c0")
 	mustOverwrite(t, d, "c1")
@@ -880,13 +880,18 @@ func TestGC_KeepsBlobSharedByRestoreAfterTrim(t *testing.T) {
 	}
 	mustOverwrite(t, d, "d0")
 
+	// The restore copied old-blob for its head; the overwrite kept that copy as a
+	// version and the trim dropped the oldest entry, the one naming old-blob.
 	ageAllBlobs(blob, time.Now().Add(-2*time.Hour))
 	r := testGC(store, blob, false).Run(context.Background())
-	if r.Errors != 0 || r.BlobsDeleted != 0 {
-		t.Errorf("GC: errors=%d deleted=%d, want 0 and 0", r.Errors, r.BlobsDeleted)
+	if r.Errors != 0 || r.BlobsDeleted != 1 {
+		t.Errorf("GC: errors=%d deleted=%d, want 0 and the one trimmed blob", r.Errors, r.BlobsDeleted)
 	}
-	if _, ok := blob.blobs[BlobKey("s1", "old-blob")]; !ok {
-		t.Error("old-blob is referenced by the newest snapshot and must survive")
+	if _, ok := blob.blobs[BlobKey("s1", "old-blob")]; ok {
+		t.Error("old-blob is referenced by nothing after the trim and must be reclaimed")
+	}
+	if !versionContents(t, store, blob)["original"] {
+		t.Error("the original content is no longer a version")
 	}
 	assertReferencedBlobsExist(t, store, blob)
 }

@@ -150,6 +150,11 @@ type Options struct {
 	// "0" leaves them to the sweep alone.
 	GCUploadReapInterval string `mapstructure:"gc_upload_reap_interval"`
 
+	// Orphan reapers. Both start in dry-run: an unset or false option only
+	// counts and logs what the reaper would do. GCDryRun forces dry-run.
+	GCOrphanReaperLive        bool `mapstructure:"gc_orphan_reaper_live"`
+	GCOrphanVersionReaperLive bool `mapstructure:"gc_orphan_version_reaper_live"`
+
 	// Identity-orphan reaping (GC). The driver resolves space-owner liveness
 	// through the CS3 gateway acting as the configured service account. When
 	// any of these is empty the resolver is disabled (GC still runs the
@@ -295,6 +300,14 @@ func (o *Options) GCMinAgeDuration() time.Duration {
 // disables the ticker.
 func (o *Options) GCUploadReapIntervalDuration() time.Duration {
 	return parseDurationOrDefault(o.GCUploadReapInterval, time.Hour)
+}
+
+// OrphanReaperDryRun reports whether the unlinked-node reaper only counts.
+func (o *Options) OrphanReaperDryRun() bool { return o.GCDryRun || !o.GCOrphanReaperLive }
+
+// OrphanVersionReaperDryRun reports whether the orphan-version reaper only counts.
+func (o *Options) OrphanVersionReaperDryRun() bool {
+	return o.GCDryRun || !o.GCOrphanVersionReaperLive
 }
 
 // S3ConfigComplete returns true if all required S3 configuration is provided.

@@ -25,8 +25,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 
@@ -120,7 +118,16 @@ func (d *kvfsDriver) lookupVersion(spaceID, nodeID, key string) (*VersionEntry, 
 	v, err := d.store.GetVersion(spaceID, nodeID, entryKey)
 	switch {
 	case errors.Is(err, ErrNotFound):
-		return nil, errtypes.NotFound(key)
+		// A direct read may come from a lagging replica: the absence is
+		// confirmed at the leader before it becomes a refusal.
+		lv, found, lerr := d.store.GetVersionAuthoritative(spaceID, nodeID, entryKey)
+		if lerr != nil {
+			return nil, fmt.Errorf("kvfs: confirm version %q of node %s at the leader: %w", entryKey, nodeID, lerr)
+		}
+		if !found {
+			return nil, errtypes.NotFound(key)
+		}
+		return lv, nil
 	case err != nil:
 		return nil, fmt.Errorf("kvfs: get version %q of node %s: %w", entryKey, nodeID, err)
 	}
@@ -240,82 +247,6 @@ func (d *kvfsDriver) DownloadRevision(ctx context.Context, ref *provider.Referen
 	return ri, reader, nil
 }
 
-// RestoreRevision makes a version the file's content again; the replaced
-// content becomes a new version and the restored entry stays listed.
-func (d *kvfsDriver) RestoreRevision(ctx context.Context, ref *provider.Reference, key string) error {
-	nodeRef, err := versionOwnerRef(ref, key)
-	if err != nil {
-		return err
-	}
-	spaceID, nodeID, authNode, _, err := d.resolveAndAuthorize(ctx, nodeRef, func(rp *provider.ResourcePermissions) bool { return rp.RestoreFileVersion })
-	if err != nil {
-		return err
-	}
-	if err := d.checkNodeLock(ctx, authNode); err != nil {
-		return err
-	}
-
-	version, err := d.lookupVersion(spaceID, nodeID, key)
-	if err != nil {
-		return err
-	}
-
-	node, rev, err := d.store.GetNode(spaceID, nodeID)
-	if err != nil {
-		return err
-	}
-
-	// Detached commit context so the head switch, propagation, trim and the
-	// event survive a cancelled request. See [kvfsDriver.commitPhase].
-	commitCtx, cancel := d.commitPhase(ctx)
-	defer cancel()
-
-	// Snapshot before the head moves, so the replaced blob always stays referenced.
-	now := time.Now().UnixNano()
-	if !d.opts.DisableVersioning {
-		currentVersion := &VersionEntry{
-			Key:      uuid.New().String(),
-			NodeID:   nodeID,
-			SpaceID:  spaceID,
-			BlobID:   node.BlobID,
-			BlobSize: node.BlobSize,
-			MTime:    node.MTime,
-			ETag:     node.ETag,
-			Size:     node.Size,
-			Checksum: node.Checksum,
-
-			SnapshotTime: now,
-		}
-		if err := d.store.PutVersion(currentVersion); err != nil {
-			d.log.Warn().Err(err).Str("node_id", nodeID).Msg("failed to create version entry")
-		}
-	}
-
-	sizeDelta := version.Size - node.Size
-	node.BlobID = version.BlobID
-	node.BlobSize = version.BlobSize
-	node.Size = version.Size
-	node.Checksum = version.Checksum
-	node.MTime = now
-	node.ETag = calculateEtag(nodeID, now)
-
-	if err := d.store.PutNode(node, rev); err != nil {
-		return err
-	}
-
-	d.propagateTreeSize(commitCtx, spaceID, node.ParentID, sizeDelta)
-
-	// Trim only after the head commit and never the restored entry, which now
-	// shares the head's blob.
-	if !d.opts.DisableVersioning {
-		d.trimVersions(commitCtx, spaceID, nodeID, version.Key)
-	}
-
-	return nil
-}
-
-// takenAt orders version entries by when they were taken. An entry without a SnapshotTime falls
-// back to its MTime, which is the commit time unless a client set the date.
 func (v *VersionEntry) takenAt() int64 {
 	if v.SnapshotTime != 0 {
 		return v.SnapshotTime

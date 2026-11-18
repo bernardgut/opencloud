@@ -18,6 +18,7 @@ package kvfs
 import (
 	"bytes"
 	"crypto/rand"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -572,6 +573,53 @@ func TestNATSStreamUploadCache_UpdateStreamFailureLogsWarning(t *testing.T) {
 	}
 	if !strings.Contains(out, `"level":"warn"`) {
 		t.Fatalf("expected warn level, got: %q", out)
+	}
+}
+
+// A failed config-drift reconcile is counted under the stream's name.
+func TestNATSStreamUploadCache_UpdateStreamFailureCounted(t *testing.T) {
+	const metric = "kvfs_upload_cache_stream_reconcile_failures_total"
+	js := embeddedNATS(t)
+	if _, err := newNATSStreamUploadCache(js, defaultNATSCacheOpts(), nopCacheLogger()); err != nil {
+		t.Fatalf("initial create: %v", err)
+	}
+	opts := defaultNATSCacheOpts()
+	opts.Storage = "memory" // file → memory: JetStream refuses the update
+	labels := map[string]string{"stream": opts.StreamName}
+	before := getCounterValue(t, metric, labels)
+
+	if _, err := newNATSStreamUploadCache(js, opts, nopCacheLogger()); err != nil {
+		t.Fatalf("UpdateStream failure must be non-fatal, got: %v", err)
+	}
+
+	if d := getCounterValue(t, metric, labels) - before; d != 1 {
+		t.Fatalf("%s{stream=%s} delta = %v, want 1", metric, opts.StreamName, d)
+	}
+}
+
+// The reconcile-failure series of a stream exists at zero as soon as the
+// cache is built, before any reconcile could run.
+func TestNewNATSStreamUploadCache_PreinitialisesReconcileFailureSeries(t *testing.T) {
+	const metric = "kvfs_upload_cache_stream_reconcile_failures_total"
+	js := embeddedNATS(t)
+	opts := defaultNATSCacheOpts()
+	opts.StreamName = fmt.Sprintf("PREINIT-%d", time.Now().UnixNano())
+	opts.SubjectPrefix = strings.ToLower(opts.StreamName)
+
+	if _, err := newNATSStreamUploadCache(js, opts, nopCacheLogger()); err != nil {
+		t.Fatalf("newNATSStreamUploadCache: %v", err)
+	}
+
+	mf, ok := gatherKVFSMetrics(t)[metric]
+	if !ok {
+		t.Fatalf("%s not gathered", metric)
+	}
+	m := findMetric(mf, map[string]string{"stream": opts.StreamName})
+	if m == nil {
+		t.Fatalf("%s has no series for stream %s after the constructor", metric, opts.StreamName)
+	}
+	if v := m.GetCounter().GetValue(); v != 0 {
+		t.Fatalf("%s{stream=%s} = %v after the constructor, want 0", metric, opts.StreamName, v)
 	}
 }
 

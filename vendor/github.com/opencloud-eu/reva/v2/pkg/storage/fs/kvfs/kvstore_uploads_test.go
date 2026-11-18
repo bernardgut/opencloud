@@ -21,6 +21,8 @@ package kvfs
 
 import (
 	"testing"
+
+	"github.com/nats-io/nats.go"
 )
 
 func TestListUploadsBySpace_SkipsUndecodable_RealStore(t *testing.T) {
@@ -66,5 +68,35 @@ func TestListUploadsBySpace_SkipsUndecodable_RealStore(t *testing.T) {
 	}
 	if corrupt != 1 {
 		t.Fatalf("raw listing shows %d undecodable corrupt-sess entries, want 1", corrupt)
+	}
+}
+
+// The uploads bucket's undecodable-skip series exists at zero as soon as the
+// store is open; the other buckets, whose listings decode no upload entry,
+// have none.
+func TestNewKVStore_PreinitialisesUploadsUndecodableSeries(t *testing.T) {
+	const metric = "kvfs_kv_uploads_undecodable_skipped_total"
+	_, url := embeddedNATSWithURL(t)
+	s, err := NewKVStore(&Options{NATSNodes: []string{url}, BucketPrefix: "preinit-und"}, nil)
+	if err != nil {
+		t.Fatalf("NewKVStore: %v", err)
+	}
+	t.Cleanup(s.Close)
+
+	mf, ok := gatherKVFSMetrics(t)[metric]
+	if !ok {
+		t.Fatalf("%s not gathered", metric)
+	}
+	m := findMetric(mf, map[string]string{"bucket": s.uploads.Bucket()})
+	if m == nil {
+		t.Fatalf("%s has no series for the uploads bucket %s after NewKVStore", metric, s.uploads.Bucket())
+	}
+	if v := m.GetCounter().GetValue(); v != 0 {
+		t.Fatalf("%s{bucket=%s} = %v after NewKVStore, want 0", metric, s.uploads.Bucket(), v)
+	}
+	for _, kv := range []nats.KeyValue{s.nodes, s.children, s.spaces, s.trash, s.versions, s.locks} {
+		if findMetric(mf, map[string]string{"bucket": kv.Bucket()}) != nil {
+			t.Errorf("%s has a series for bucket %s, whose listings decode no upload entry", metric, kv.Bucket())
+		}
 	}
 }

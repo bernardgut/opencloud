@@ -16,6 +16,7 @@
 package kvfs
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -33,11 +34,14 @@ type MetadataStore interface {
 	GetNode(spaceID, nodeID string) (*NodeEntry, uint64, error)
 	PutNode(n *NodeEntry, expectedRev uint64) error
 	DeleteNode(spaceID, nodeID string) error
+	DeleteNodeAt(spaceID, nodeID string, expectedRev uint64) error
 	ListNodesBySpace(spaceID string) ([]*NodeEntry, error)
 	GetNodes(spaceID string, nodeIDs []string) (map[string]*NodeEntry, error)
 	GetChildren(spaceID, parentID string) (ChildMap, uint64, error)
 	ConfirmChildAuthoritative(spaceID, parentID, name string) (string, bool, error)
 	GetNodeAuthoritative(spaceID, nodeID string) (*NodeEntry, bool, error)
+	GetNodeAtLeader(spaceID, nodeID string) (*NodeEntry, bool, error)
+	GetNodeWithRevAtLeader(spaceID, nodeID string) (*NodeEntry, uint64, bool, error)
 	GetSpaceAuthoritative(spaceID string) (*SpaceEntry, bool, error)
 	PutChildren(spaceID, parentID string, children ChildMap, expectedRev uint64) error
 	DeleteChildren(spaceID, parentID string) error
@@ -46,7 +50,9 @@ type MetadataStore interface {
 	DeleteSpace(spaceID string) error
 	ListSpaces(filter func(*SpaceEntry) bool) ([]*SpaceEntry, error)
 	PutTrash(t *TrashEntry) error
+	CreateTrash(t *TrashEntry) error
 	GetTrash(spaceID, key string) (*TrashEntry, uint64, error)
+	GetTrashAuthoritative(spaceID, key string) (*TrashEntry, bool, error)
 	DeleteTrash(spaceID, key string, expectedRev uint64) error
 	ClaimTrash(spaceID, key string) (*TrashEntry, error)
 	ListTrash(spaceID string) ([]*TrashEntry, error)
@@ -55,6 +61,7 @@ type MetadataStore interface {
 	ListVersions(spaceID, nodeID string) ([]*VersionEntry, error)
 	ListVersionsBySpace(spaceID string) ([]*VersionEntry, error)
 	GetVersion(spaceID, nodeID, key string) (*VersionEntry, error)
+	GetVersionAuthoritative(spaceID, nodeID, key string) (*VersionEntry, bool, error)
 	DeleteVersion(spaceID, nodeID, key string) error
 	PutUpload(u *UploadSession) error
 	GetUpload(uploadID string) (*UploadSession, error)
@@ -135,12 +142,13 @@ func NewKVStore(opts *Options, log *zerolog.Logger) (*KVStore, error) {
 	// raised MaxValueSize so directories with many entries do not hit the
 	// default 1 MiB NATS KV value ceiling (see Options.ChildrenMaxValueSize).
 	childrenBucket := opts.BucketName("children")
+	uploadsBucket := opts.BucketName("uploads")
 	buckets := map[string]*nats.KeyValue{
 		opts.BucketName("nodes"):    &store.nodes,
 		childrenBucket:              &store.children,
 		opts.BucketName("spaces"):   &store.spaces,
 		opts.BucketName("trash"):    &store.trash,
-		opts.BucketName("uploads"):  &store.uploads,
+		uploadsBucket:               &store.uploads,
 		opts.BucketName("versions"): &store.versions,
 		opts.BucketName("locks"):    &store.locks,
 	}
@@ -175,6 +183,10 @@ func NewKVStore(opts *Options, log *zerolog.Logger) (*KVStore, error) {
 		ListingEntriesAfterMarker.WithLabelValues(name)
 		ListingFollowerBehind.WithLabelValues(name)
 		EnsureReplicasFailures.WithLabelValues(name)
+		if name == uploadsBucket {
+			// Only the uploads bucket's listings decode upload entries.
+			UploadsUndecodableSkipped.WithLabelValues(name)
+		}
 	}
 
 	return store, nil
@@ -380,6 +392,21 @@ func (s *KVStore) DeleteNode(spaceID, nodeID string) error {
 	KVOperationDuration.WithLabelValues("nodes", "delete").Observe(time.Since(start).Seconds())
 	if err != nil && err != nats.ErrKeyNotFound {
 		return errors.Wrap(err, "kvfs: failed to delete node")
+	}
+	return nil
+}
+
+// DeleteNodeAt deletes a node at the revision read; a changed or gone record is ErrCASConflict.
+func (s *KVStore) DeleteNodeAt(spaceID, nodeID string, expectedRev uint64) error {
+	start := time.Now()
+	err := s.nodes.Delete(nodeKey(spaceID, nodeID), nats.LastRevision(expectedRev))
+	KVOperationDuration.WithLabelValues("nodes", "delete").Observe(time.Since(start).Seconds())
+	if err != nil {
+		if isWrongLastSequence(err) {
+			CASConflicts.WithLabelValues("nodes").Inc()
+			return ErrCASConflict
+		}
+		return errors.Wrap(err, "kvfs: failed to delete node at revision")
 	}
 	return nil
 }
@@ -612,6 +639,27 @@ func (s *KVStore) PutTrash(t *TrashEntry) error {
 	return errors.Wrap(err, "kvfs: failed to put trash entry")
 }
 
+// CreateTrash stores a trash entry only while no entry exists under its key. A claimed entry is
+// re-armed with it, so an entry a newer delete wrote under the same key is never overwritten;
+// that case is ErrCASConflict, as every create conflict of this store.
+func (s *KVStore) CreateTrash(t *TrashEntry) error {
+	data, err := msgpack.Marshal(t)
+	if err != nil {
+		return errors.Wrap(err, "kvfs: failed to marshal trash entry")
+	}
+	start := time.Now()
+	_, err = s.trash.Create(trashKey(t.SpaceID, t.Key), data)
+	KVOperationDuration.WithLabelValues("trash", "create").Observe(time.Since(start).Seconds())
+	if err != nil {
+		if errors.Is(err, nats.ErrKeyExists) || isWrongLastSequence(err) {
+			CASConflicts.WithLabelValues("trash").Inc()
+			return ErrCASConflict
+		}
+		return errors.Wrap(err, "kvfs: failed to create trash entry")
+	}
+	return nil
+}
+
 // GetTrash retrieves a trash entry and the KV revision it was read at.
 func (s *KVStore) GetTrash(spaceID, key string) (*TrashEntry, uint64, error) {
 	start := time.Now()
@@ -704,6 +752,21 @@ func (s *KVStore) PutVersion(v *VersionEntry) error {
 	}
 	start := time.Now()
 	_, err = s.versions.Put(versionKey(v.SpaceID, v.NodeID, v.Key), data)
+	KVOperationDuration.WithLabelValues("versions", "put").Observe(time.Since(start).Seconds())
+	return errors.Wrap(err, "kvfs: failed to put version")
+}
+
+// PutVersionBounded is PutVersion with a per-call deadline: the KeyValue put API carries none and
+// inherits the shared MaxWait, which a hung versions leader would spend whole. The publish goes to
+// the key's KV subject, so the entry is the one PutVersion writes.
+func (s *KVStore) PutVersionBounded(ctx context.Context, v *VersionEntry) error {
+	data, err := msgpack.Marshal(v)
+	if err != nil {
+		return errors.Wrap(err, "kvfs: failed to marshal version")
+	}
+	subject := "$KV." + s.versions.Bucket() + "." + versionKey(v.SpaceID, v.NodeID, v.Key)
+	start := time.Now()
+	_, err = s.js.PublishMsg(&nats.Msg{Subject: subject, Data: data}, nats.Context(ctx))
 	KVOperationDuration.WithLabelValues("versions", "put").Observe(time.Since(start).Seconds())
 	return errors.Wrap(err, "kvfs: failed to put version")
 }
